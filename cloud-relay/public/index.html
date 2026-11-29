@@ -2,8 +2,8 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, interactive-widget=resizes-content" />
-  <title>JetPrint — Mobile Print &amp; Pay</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+  <title>JetPrint | Print &amp; pay</title>
   <link rel="stylesheet" href="/styles.css" />
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" defer></script>
 </head>
@@ -11,14 +11,14 @@
   <div class="app-shell">
     <header class="topbar">
       <div class="brand">
-        <span class="brand-icon" aria-hidden="true">🖨️</span>
+        <img class="brand-logo" src="/jetprint.png" width="38" height="38" alt="">
         <div>
           <h1>JetPrint</h1>
           <p class="subtitle" id="shopName">Self-Service Cloud Print</p>
         </div>
       </div>
       <div class="topbar-actions">
-        <span class="status-pill" id="kioskStatus">Checking…</span>
+        <span class="status-pill" role="status" id="kioskStatus">Checking…</span>
         <button type="button" class="btn btn-sm btn-primary" id="topUploadBtn" hidden>+ Upload</button>
       </div>
     </header>
@@ -37,13 +37,14 @@
 
       <!-- Machine ID missing / lookup -->
       <section class="card" id="machineLookupCard" hidden>
-        <h2>Connect to a Kiosk</h2>
-        <p class="muted">Scan the QR code on the JetPrint Kiosk, or enter the Machine ID below.</p>
+        <div class="connect-copy"><h2>Print from your phone.</h2>
+        <p class="muted">Scan the QR code at your kiosk, or enter its machine ID to get started.</p>
+        <label class="field-label" for="machineIdInput">Machine ID</label>
         <form id="machineForm" class="inline-form">
           <input
             type="text"
             id="machineIdInput"
-            placeholder="e.g. kiosk_a1b2c3d4"
+            placeholder="e.g. jp-a1b2c3d4e5f6"
             inputmode="text"
             autocorrect="off"
             autocapitalize="none"
@@ -55,27 +56,31 @@
         <div class="lookup-actions" id="machineLookupActions" hidden>
           <button type="button" class="btn btn-sm btn-secondary" id="retryMachineBtn">Retry</button>
           <button type="button" class="btn btn-sm btn-secondary" id="clearMachineBtn">Try Another ID</button>
-        </div>
+        </div></div>
+        <aside class="collection-guide"><img src="/jetprint.png" width="56" height="56" alt="">
+          <h3>At the kiosk</h3><ol><li>Choose your documents.</li><li>Check the price and pay.</li><li>Collect your prints.</li></ol>
+        </aside>
       </section>
 
       <!-- Error / Offline banner -->
       <div class="banner banner-warn" id="kioskOfflineBanner" hidden>
-        Kiosk is currently offline. You can still upload and pay — your job will print as soon as it reconnects.
+        This kiosk is offline. You can upload and pay now, but collection depends on the kiosk reconnecting before the job expires.
       </div>
-      <div class="banner banner-error" id="errorBanner" hidden></div>
+      <div class="banner banner-error" role="alert" id="errorBanner" hidden></div>
 
       <!-- Empty Upload State -->
       <section class="card" id="emptyUploadCard" hidden>
+        <h2>Choose your documents</h2>
         <div class="pricing-bar">
-          <span>B&amp;W: <strong id="bwRateEmpty">—</strong>/pg</span>
-          <span id="colorRateEmptyContainer">Color: <strong id="colorRateEmpty">—</strong>/pg</span>
+          <span>B&amp;W: <strong id="bwRateEmpty">…</strong>/pg</span>
+          <span id="colorRateEmptyContainer">Color: <strong id="colorRateEmpty">…</strong>/pg</span>
           <span id="paperSizesEmptyRow">Sizes: <strong id="paperSizesEmpty">A4</strong></span>
         </div>
-        <label class="dropzone" id="dropzone" for="fileInput">
-          <div class="dropzone-icon">📄</div>
-          <div class="dropzone-title">Tap to select PDF or Images</div>
-          <div class="dropzone-sub">PDF, PNG, JPG, WEBP • Up to 10 files (25 MB each)</div>
-        </label>
+        <button class="dropzone" id="dropzone" type="button">
+          <span class="dropzone-icon" aria-hidden="true">↑</span>
+          <span class="dropzone-title">Select files</span>
+          <span class="dropzone-sub">PDF, PNG, JPG or WebP · Up to 10 files, 25 MB each</span>
+        </button>
       </section>
 
       <!-- QwikPrint-style Document Carousel + Per-Document Settings -->
@@ -84,7 +89,7 @@
           <div class="carousel-header">
             <span class="doc-counter" id="docCounter">1 / 1</span>
             <span class="doc-name" id="activeDocName">document.pdf</span>
-            <button type="button" class="icon-btn danger" id="deleteDocBtn" title="Remove document" aria-label="Remove document">🗑️</button>
+            <button type="button" class="icon-btn danger" id="deleteDocBtn" title="Remove document" aria-label="Remove document">×</button>
           </div>
 
           <div class="carousel-stage">
@@ -92,7 +97,7 @@
             <div class="thumb-frame" id="thumbFrame">
               <div class="sheet-stage" id="thumbSheetStage"></div>
               <span class="duplex-pill" id="thumbDuplexBadge" hidden></span>
-              <button type="button" class="preview-pill" id="openPreviewBtn">PREVIEW</button>
+              <button type="button" class="preview-pill" id="openPreviewBtn">Preview</button>
             </div>
             <button type="button" class="nav-arrow" id="nextDocBtn" aria-label="Next document">›</button>
           </div>
@@ -106,6 +111,7 @@
 
         <!-- Per-Document Settings -->
         <div class="card settings-card">
+          <h2>Print settings</h2>
           <div class="setting-row">
             <span class="setting-label">Number of Copies</span>
             <div class="stepper">
@@ -119,10 +125,10 @@
             <span class="setting-label">Color Mode</span>
             <div class="segmented" id="colorModeGroup" role="group" aria-label="Color Mode">
               <button type="button" class="seg-btn active" id="btnBw">
-                B&amp;W (<span id="bwRateBtn">—</span>)
+                B&amp;W (<span id="bwRateBtn">…</span>)
               </button>
               <button type="button" class="seg-btn" id="btnColor">
-                Color (<span id="colorRateBtn">—</span>)
+                Color (<span id="colorRateBtn">…</span>)
               </button>
             </div>
           </div>
@@ -152,7 +158,7 @@
             </div>
           </div>
 
-          <button type="button" class="more-toggle" id="moreToggleBtn">
+          <button type="button" class="more-toggle" aria-expanded="false" aria-controls="morePanel" id="moreToggleBtn">
             <span>More Options</span>
             <span id="moreToggleIcon">▾</span>
           </button>
@@ -169,22 +175,27 @@
             </div>
 
             <div class="setting-block">
-              <span class="setting-label">Pages Selection</span>
-              <div class="segmented" role="group" aria-label="Page Range Mode">
+              <span class="setting-label">Pages to print</span>
+              <div id="pageModeGroup" class="segmented" role="group" aria-label="Pages to print">
                 <button type="button" class="seg-btn active" id="btnRangeAll">All Pages</button>
-                <button type="button" class="seg-btn" id="btnRangeCustom">Custom Range</button>
+                <button type="button" class="seg-btn" id="btnRangeCustom" aria-expanded="false" aria-controls="rangeForm">Choose pages</button>
               </div>
-              <input
-                type="text"
-                id="pageRangeInput"
-                class="range-input"
-                placeholder="e.g. 1-3, 5"
-                inputmode="numeric"
-                autocorrect="off"
-                autocapitalize="none"
-                spellcheck="false"
-                hidden
-              />
+              <p class="muted range-summary" id="rangeSummary"></p>
+              <form id="rangeForm" class="range-editor" aria-label="Choose pages" hidden>
+                <label class="field-label" for="pageRangeInput">Page numbers or ranges</label>
+                <input id="pageRangeInput" class="range-input" type="text" placeholder="e.g. 1–3, 5" aria-describedby="rangeFeedback" autocomplete="off" spellcheck="false">
+                <p class="muted" id="rangeFeedback" role="status"></p>
+                <div class="page-grid" id="pageGrid" role="group" aria-label="Toggle individual pages"></div>
+                <div class="range-pager" id="rangePager" hidden>
+                  <button class="btn" id="prevPageGroup" type="button">Previous</button>
+                  <span id="pageGroupLabel"></span>
+                  <button class="btn" id="nextPageGroup" type="button">Next</button>
+                </div>
+                <div class="range-actions">
+                  <button class="btn" id="cancelRange" type="button">Cancel</button>
+                  <button class="btn btn-primary" id="applyRange" type="submit" disabled>Apply selection</button>
+                </div>
+              </form>
             </div>
           </div>
         </div>
@@ -212,10 +223,15 @@
         </button>
       </section>
     </main>
+    <nav class="info-links" aria-label="Service information">
+      <a target="_blank" rel="noopener" href="/about">About JetPrint</a><a target="_blank" rel="noopener" href="/pricing">Services &amp; pricing</a><a target="_blank" rel="noopener" href="/delivery">Shipping &amp; collection</a>
+      <a target="_blank" rel="noopener" href="/contact">Contact us</a><a target="_blank" rel="noopener" href="/terms">Terms &amp; conditions</a><a target="_blank" rel="noopener" href="/privacy">Privacy policy</a><a target="_blank" rel="noopener" href="/refunds">Cancellations &amp; refunds</a>
+    </nav>
 
     <!-- Sticky Bottom Summary Bar -->
     <footer class="sticky-footer" id="stickyFooter" hidden>
       <div class="footer-info">
+        <div class="order-links"><a href="/terms" target="_blank" rel="noopener">Terms</a> · <a href="/refunds" target="_blank" rel="noopener">Refunds</a></div>
         <div class="footer-pages"><span id="totalPagesLabel">0</span> billable pages</div>
         <div class="footer-total" id="totalCostLabel">₹0.00</div>
       </div>
@@ -225,8 +241,9 @@
     </footer>
   </div>
 
+
   <!-- Full-Screen Preview Modal -->
-  <div class="modal-backdrop" id="previewModal" hidden>
+  <dialog class="modal-backdrop" id="previewModal" aria-labelledby="modalDocTitle">
     <div class="modal-shell">
       <div class="modal-header">
         <span class="modal-title" id="modalDocTitle">Preview</span>
@@ -241,7 +258,7 @@
         <button type="button" class="btn btn-sm btn-secondary" id="modalNextPage">Next ›</button>
       </div>
     </div>
-  </div>
+  </dialog>
 
   <script src="/app.js"></script>
 </body>

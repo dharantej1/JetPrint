@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import express, { type Request, type Response, type Router } from 'express';
+import express, { type NextFunction, type Request, type Response, type Router } from 'express';
 import multer from 'multer';
 import type { RelayConfig } from '../config.js';
 import {
@@ -663,6 +663,31 @@ export function createApiRouter(
       status: completed.job.status,
       dispatched: completed.dispatched,
     });
+  });
+
+  router.use((_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API route not found' });
+  });
+
+  router.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof multer.MulterError) {
+      const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+      const message =
+        err.code === 'LIMIT_FILE_SIZE'
+          ? 'File exceeds the 25 MB size limit'
+          : err.code === 'LIMIT_FILE_COUNT'
+            ? 'You can upload up to 10 files at a time'
+            : err.message;
+      res.status(status).json({ error: message });
+      return;
+    }
+
+    const status =
+      typeof (err as { status?: unknown })?.status === 'number'
+        ? (err as { status: number }).status
+        : 500;
+    const message = err instanceof Error ? err.message : 'Internal server error';
+    res.status(status).json({ error: message });
   });
 
   return router;

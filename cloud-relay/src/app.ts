@@ -5,6 +5,7 @@ import cors from 'cors';
 import express, { type Express } from 'express';
 import { loadConfig, type RelayConfig } from './config.js';
 import { createApiRouter, type RawBodyRequest } from './routes/api.js';
+import { servicePages } from './service-pages.js';
 import { RelayStore } from './store.js';
 import { KioskWsHub } from './ws.js';
 
@@ -44,6 +45,7 @@ export function createRelayServer(
 
   app.use('/api', createApiRouter(config, store, wsHub));
 
+  app.use(servicePages());
   app.use(express.static(PUBLIC_DIR));
 
   app.get('/upload', (req, res) => {

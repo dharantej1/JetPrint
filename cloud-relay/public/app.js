@@ -3,6 +3,37 @@
   const params = new URLSearchParams(window.location.search);
   let machineId = (params.get('machine_id') || '').trim();
 
+  function updateServiceLinks() {
+    const links = document.querySelectorAll('.info-links a, .order-links a');
+    links.forEach((link) => {
+      const rawHref = link.getAttribute('href');
+      if (!rawHref) return;
+      const url = new URL(rawHref, window.location.origin);
+      url.searchParams.delete('machine_id');
+      if (machineId) {
+        url.searchParams.set('machine_id', machineId);
+      }
+      link.setAttribute('href', `${url.pathname}${url.search}${url.hash}`);
+    });
+  }
+
+  async function readJsonResponse(res, fallbackMessage) {
+    const text = await res.text();
+    let data = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = null;
+    }
+    if (!res.ok) {
+      throw new Error((data && data.error) || `${fallbackMessage} (HTTP ${res.status})`);
+    }
+    if (!data || typeof data !== 'object') {
+      throw new Error(`${fallbackMessage} (unexpected server response)`);
+    }
+    return data;
+  }
+
   const state = {
     pricing: { bwPerPagePaise: 200, colorPerPagePaise: 1000, shopName: '' },
     supportedPaperSizes: ['A4'],
@@ -269,8 +300,9 @@
   function statusLabel(status) {
     switch (status) {
       case 'paid':
+        return 'Payment confirmed';
       case 'dispatched':
-        return 'Waiting for OTP at Kiosk';
+        return 'Sent to kiosk';
       case 'printing':
         return 'Printing...';
       case 'printed':
@@ -342,10 +374,10 @@
       card.innerHTML = `
         <span class="otp-status-badge ${badgeClass}">${escapeHtml(statusLabel(entry.status))}</span>
         <h2>Active Print OTP</h2>
-        <p class="muted">Enter this 6-digit OTP on Kiosk <strong>${escapeHtml(entry.machineId)}</strong></p>
+        <p class="muted">For self-service printing, enter this code at kiosk <strong>${escapeHtml(entry.machineId)}</strong></p>
         <div class="otp-display">${escapeHtml(entry.otp)}</div>
         ${docsHtml}
-        ${entry.error ? `<p class="muted" style="color:#fca5a5">${escapeHtml(entry.error)}</p>` : ''}
+        ${entry.error ? `<p class="muted" style="color:var(--error)">${escapeHtml(entry.error)}</p>` : ''}
         <p class="muted" style="font-size:0.75rem">Job: ${escapeHtml(entry.jobId)}</p>
         <button type="button" class="btn btn-secondary dismiss-otp-btn">Dismiss</button>
       `;
@@ -387,7 +419,7 @@
           continue;
         }
         if (!res.ok) continue;
-        const data = await res.json();
+        const data = await readJsonResponse(res, 'Relay unavailable');
         if (data.status !== entry.status || data.error !== entry.error) {
           entry.status = data.status;
           entry.error = data.error || null;
@@ -570,7 +602,7 @@
     const paperDim = getPaperDimensions(s.paperSize);
     const aspectW = isLandscape ? paperDim.height : paperDim.width;
     const aspectH = isLandscape ? paperDim.width : paperDim.height;
-    sheet.style.aspectRatio = `${aspectW} / ${aspectH}`;
+    sheet.style.setProperty('--sheet-ratio', String(aspectW / aspectH));
     sheet.className = [
       'preview-sheet',
       isLandscape ? 'sheet-landscape' : 'sheet-portrait',
@@ -605,7 +637,7 @@
           cell.innerHTML = `<div class="nup-fallback">Page ${pageNum}</div>`;
         });
       } else {
-        cell.innerHTML = `<div class="nup-fallback">📄<br/>Page ${pageNum}</div>`;
+        cell.innerHTML = `<div class="nup-fallback">Page ${pageNum}</div>`;
       }
       return cell;
     });
@@ -647,7 +679,11 @@
     els.emptyUploadCard.hidden = hasDocs || !machineId;
     els.workspaceSection.hidden = !hasDocs;
     els.stickyFooter.hidden = !hasDocs;
-    els.topUploadBtn.hidden = !machineId;
+    els.topUploadBtn.hidden = !machineId || !hasDocs;
+
+    if (editingRangeFor !== state.docs[state.activeIndex]) editingRangeFor = null;
+    rangeForm.hidden = !editingRangeFor;
+    els.btnRangeCustom.setAttribute('aria-expanded', String(Boolean(editingRangeFor)));
 
     if (!hasDocs) {
       return;
@@ -700,12 +736,15 @@
     });
 
     const isAll = !s.pageRange || s.pageRange.toLowerCase() === 'all';
-    els.btnRangeAll.classList.toggle('active', isAll);
-    els.btnRangeCustom.classList.toggle('active', !isAll);
-    els.pageRangeInput.hidden = isAll;
-    if (!isAll) {
-      els.pageRangeInput.value = s.pageRange;
-    }
+    els.btnRangeAll.classList.toggle('active', isAll && !editingRangeFor);
+    els.btnRangeCustom.classList.toggle('active', !isAll || Boolean(editingRangeFor));
+    els.workspaceSection.querySelectorAll('.seg-btn').forEach(button => {
+      button.setAttribute('aria-pressed', String(button.classList.contains('active')));
+    });
+    document.getElementById('pageModeGroup').hidden = doc.pageCount === 1;
+    document.getElementById('rangeSummary').textContent = doc.pageCount === 1
+      ? 'This document has one page.'
+      : isAll ? `All ${doc.pageCount} pages` : `Selected pages: ${s.pageRange}`;
 
     if (els.docConfigBadges) {
       els.docConfigBadges.innerHTML = buildConfigBadgesHtml(s, doc.pageCount);
@@ -721,7 +760,7 @@
     }
     els.totalPagesLabel.textContent = String(grandPages);
     els.totalCostLabel.textContent = formatInr(grandPaise);
-    els.payBtn.disabled = false;
+    els.payBtn.disabled = Boolean(editingRangeFor);
     els.payBtn.textContent = `Proceed To Pay`;
   }
 
@@ -736,7 +775,6 @@
       doc.settings.paperSize = sizes[0];
     }
 
-    els.paperSizeGroup.style.gridTemplateColumns = `repeat(${Math.max(1, sizes.length)}, minmax(0, 1fr))`;
     els.paperSizeGroup.innerHTML = '';
 
     sizes.forEach((size) => {
@@ -790,7 +828,42 @@
   // Machine & Payment Flow
   // =========================================================================
 
+  let lookupVersion = 0;
+  let connectedLookup = false;
+  let refreshPending = false;
+
+  function displayConnection(online) {
+    els.kioskStatus.textContent = online ? 'Online' : 'Offline';
+    els.kioskStatus.className = online ? 'status-pill online' : 'status-pill offline';
+    els.kioskOfflineBanner.hidden = online;
+  }
+
+  function fetchMachineInfo() {
+    return fetch(`/api/machines/${encodeURIComponent(machineId)}`, { cache: 'no-store' });
+  }
+
+  async function refreshConnection() {
+    if (document.hidden || !connectedLookup || refreshPending) return;
+    const version = lookupVersion;
+    refreshPending = true;
+    try {
+      const response = await fetchMachineInfo();
+      const data = await readJsonResponse(response, 'Status unavailable');
+      if (version === lookupVersion) displayConnection(data.online);
+    } catch {
+      if (version === lookupVersion) {
+        els.kioskStatus.textContent = 'Status unavailable';
+        els.kioskStatus.className = 'status-pill';
+        els.kioskOfflineBanner.hidden = true;
+      }
+    } finally {
+      refreshPending = false;
+    }
+  }
+
   async function loadMachine() {
+    const version = ++lookupVersion;
+    connectedLookup = false;
     renderActiveOtps();
     ensureOtpPolling();
     if (!machineId) {
@@ -816,7 +889,9 @@
     showError('');
 
     try {
-      const res = await fetch(`/api/machines/${encodeURIComponent(machineId)}`);
+      const res = await fetchMachineInfo();
+      if (version !== lookupVersion) return;
+      if (!res.ok && res.status !== 404) throw new Error('Relay unavailable');
       if (!res.ok) {
         els.kioskStatus.textContent = 'Not Found';
         els.kioskStatus.className = 'status-pill offline';
@@ -831,7 +906,8 @@
         );
         return;
       }
-      const data = await res.json();
+      const data = await readJsonResponse(res, 'Relay unavailable');
+      if (version !== lookupVersion) return;
       state.pricing = data.pricing;
       state.supportsColor = data.supportsColor ?? data.supports_color ?? true;
       const sizes = data.supportedPaperSizes || data.supported_paper_sizes;
@@ -863,19 +939,12 @@
         els.btnColor.hidden = !state.supportsColor;
       }
 
-      if (data.online) {
-        els.kioskStatus.textContent = 'Online';
-        els.kioskStatus.className = 'status-pill online';
-        els.kioskOfflineBanner.hidden = true;
-      } else {
-        els.kioskStatus.textContent = 'Offline';
-        els.kioskStatus.className = 'status-pill offline';
-        els.kioskOfflineBanner.hidden = false;
-      }
-
+      displayConnection(data.online);
+      connectedLookup = true;
       renderWorkspace();
     } catch {
-      els.kioskStatus.textContent = 'Relay Error';
+      if (version !== lookupVersion) return;
+      els.kioskStatus.textContent = 'Relay unavailable';
       els.kioskStatus.className = 'status-pill offline';
       els.machineIdInput.value = machineId;
       els.machineLookupCard.hidden = false;
@@ -939,7 +1008,7 @@
             }
           );
           if (res.ok) {
-            const data = await res.json();
+            const data = await readJsonResponse(res, 'Relay unavailable');
             if (data.otp) {
               onPaymentConfirmed(job.job_id, data.otp);
               return;
@@ -962,7 +1031,7 @@
       try {
         const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/status`);
         if (!res.ok) return;
-        const data = await res.json();
+        const data = await readJsonResponse(res, 'Relay unavailable');
         if (data.otp) {
           clearInterval(state.razorpayPollTimer);
           state.razorpayPollTimer = null;
@@ -1016,6 +1085,7 @@
     const url = new URL(window.location.href);
     url.searchParams.set('machine_id', machineId);
     window.history.replaceState({}, '', url.toString());
+    updateServiceLinks();
     void loadMachine();
   });
 
@@ -1029,6 +1099,7 @@
     const url = new URL(window.location.href);
     url.searchParams.delete('machine_id');
     window.history.replaceState({}, '', url.toString());
+    updateServiceLinks();
     void loadMachine();
     els.machineIdInput.focus();
   });
@@ -1042,6 +1113,7 @@
     }
   });
 
+  els.dropzone.addEventListener('click', () => els.fileInput.click());
   els.dropzone.addEventListener('dragover', (e) => {
     e.preventDefault();
     els.dropzone.classList.add('dragover');
@@ -1148,6 +1220,11 @@
   els.moreToggleBtn.addEventListener('click', () => {
     state.moreExpanded = !state.moreExpanded;
     els.morePanel.hidden = !state.moreExpanded;
+    if (!state.moreExpanded && editingRangeFor) {
+      editingRangeFor = null;
+      renderWorkspace();
+    }
+    els.moreToggleBtn.setAttribute('aria-expanded', String(state.moreExpanded));
     els.moreToggleIcon.textContent = state.moreExpanded ? '▴' : '▾';
   });
 
@@ -1164,51 +1241,128 @@
   els.btnRangeAll.addEventListener('click', () => {
     const doc = state.docs[state.activeIndex];
     if (doc) {
+      editingRangeFor = null;
       doc.settings.pageRange = 'all';
       renderWorkspace();
     }
   });
 
+  const rangeForm = document.getElementById('rangeForm');
+  let editingRangeFor = null;
+  const pageGrid = document.getElementById('pageGrid');
+  const applyRange = document.getElementById('applyRange');
+  const groupSize = 24;
+  let groupStart = 1;
+  let draftPages = [];
+
+  function formatPageSelection(pages) {
+    const runs = [];
+    for (let i = 0; i < pages.length; i++) {
+      const first = pages[i];
+      while (i + 1 < pages.length && pages[i + 1] === pages[i] + 1) i++;
+      runs.push(first === pages[i] ? String(first) : `${first}-${pages[i]}`);
+    }
+    return runs.join(', ');
+  }
+
+  function updateRangeDraft() {
+    const doc = state.docs[state.activeIndex];
+    const value = els.pageRangeInput.value.trim().replace(/[–—]/g, '-');
+    let error = '';
+    if (value) {
+      for (const part of value.split(',')) {
+        const match = /^(\d+)(?:\s*-\s*(\d+))?$/.exec(part.trim());
+        if (!match) {
+          error = 'Separate pages with commas. Use a hyphen for a range.';
+          break;
+        }
+        if ([match[1], match[2] ?? match[1]].some(n => Number(n) < 1 || Number(n) > doc.pageCount)) {
+          error = `Enter page numbers from 1 to ${doc.pageCount}.`;
+          break;
+        }
+      }
+    }
+    draftPages = value && !error ? getSelectedPageList(value, doc.pageCount) : [];
+    const selected = new Set(draftPages);
+    els.pageRangeInput.setAttribute('aria-invalid', String(Boolean(error)));
+    document.getElementById('rangeFeedback').textContent = error || (selected.size
+      ? `${selected.size} of ${doc.pageCount} pages selected`
+      : 'Tap a page below or enter a range above.');
+    applyRange.disabled = !selected.size;
+    for (const button of pageGrid.children) {
+      button.setAttribute('aria-pressed', String(selected.has(Number(button.value))));
+    }
+  }
+
+  function showPageGroup() {
+    const count = state.docs[state.activeIndex].pageCount;
+    const end = Math.min(groupStart + groupSize - 1, count);
+    pageGrid.replaceChildren();
+    for (let page = groupStart; page <= end; page++) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.value = String(page);
+      button.textContent = String(page);
+      button.setAttribute('aria-label', `Page ${page}`);
+      pageGrid.append(button);
+    }
+    document.getElementById('rangePager').hidden = count <= groupSize;
+    document.getElementById('prevPageGroup').disabled = groupStart === 1;
+    document.getElementById('nextPageGroup').disabled = end === count;
+    document.getElementById('pageGroupLabel').textContent = `${groupStart}–${end} of ${count}`;
+    updateRangeDraft();
+  }
+
   els.btnRangeCustom.addEventListener('click', () => {
     const doc = state.docs[state.activeIndex];
-    if (doc) {
-      if (doc.settings.pageRange === 'all') {
-        doc.settings.pageRange = `1-${doc.pageCount}`;
-      }
-      renderWorkspace();
-      els.pageRangeInput.focus();
-    }
+    if (editingRangeFor === doc) return;
+    editingRangeFor = doc;
+    groupStart = 1;
+    els.pageRangeInput.value = doc.settings.pageRange === 'all' ? '' : doc.settings.pageRange;
+    showPageGroup();
+    renderWorkspace();
   });
-
-  els.pageRangeInput.addEventListener('input', () => {
-    const doc = state.docs[state.activeIndex];
-    if (doc) {
-      doc.settings.pageRange = els.pageRangeInput.value || 'all';
-      const totals = computeDocTotals(doc);
-      els.activeDocPages.textContent = `${doc.pageCount} page${doc.pageCount > 1 ? 's' : ''} (${totals.billableSheets} billable)`;
-      els.activeDocCost.textContent = formatInr(totals.amountPaise);
-      let grandPages = 0;
-      let grandPaise = 0;
-      for (const d of state.docs) {
-        const t = computeDocTotals(d);
-        grandPages += t.billableSheets;
-        grandPaise += t.amountPaise;
-      }
-      els.totalPagesLabel.textContent = String(grandPages);
-      els.totalCostLabel.textContent = formatInr(grandPaise);
-      void renderThumbnail(doc);
-    }
+  els.pageRangeInput.addEventListener('input', updateRangeDraft);
+  pageGrid.addEventListener('click', event => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    const page = Number(button.value);
+    const pages = draftPages.includes(page)
+      ? draftPages.filter(n => n !== page)
+      : [...draftPages, page].sort((a, b) => a - b);
+    els.pageRangeInput.value = formatPageSelection(pages);
+    updateRangeDraft();
+  });
+  document.getElementById('prevPageGroup').addEventListener('click', () => {
+    groupStart -= groupSize;
+    showPageGroup();
+  });
+  document.getElementById('nextPageGroup').addEventListener('click', () => {
+    groupStart += groupSize;
+    showPageGroup();
+  });
+  function finishRangeEdit() {
+    editingRangeFor = null;
+    renderWorkspace();
+    els.btnRangeCustom.focus();
+  }
+  document.getElementById('cancelRange').addEventListener('click', finishRangeEdit);
+  rangeForm.addEventListener('submit', event => {
+    event.preventDefault();
+    if (!draftPages.length) return;
+    state.docs[state.activeIndex].settings.pageRange = formatPageSelection(draftPages);
+    finishRangeEdit();
   });
 
   // Preview Modal events
   els.openPreviewBtn.addEventListener('click', () => {
     state.modalPage = 1;
-    els.previewModal.hidden = false;
+    els.previewModal.showModal();
     void renderModalContent();
   });
 
   els.closePreviewBtn.addEventListener('click', () => {
-    els.previewModal.hidden = true;
+    els.previewModal.close();
   });
 
   els.modalPrevPage.addEventListener('click', () => {
@@ -1257,10 +1411,7 @@
         method: 'POST',
         body: form,
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Upload failed');
-      }
+      const data = await readJsonResponse(res, 'Upload failed');
 
       state.currentJob = data;
       els.workspaceSection.hidden = true;
@@ -1293,10 +1444,7 @@
         `/api/dev/jobs/${encodeURIComponent(state.currentJob.job_id)}/pay`,
         { method: 'POST' }
       );
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Dev payment failed');
-      }
+      const data = await readJsonResponse(res, 'Dev payment failed');
       onPaymentConfirmed(data.job_id, data.otp);
     } catch (err) {
       showError(err instanceof Error ? err.message : 'Payment failed');
@@ -1320,7 +1468,12 @@
     renderWorkspace();
   });
 
+  document.addEventListener('visibilitychange', refreshConnection);
+  window.addEventListener('online', refreshConnection);
+  window.setInterval(refreshConnection, 15_000);
+
   // Init
+  updateServiceLinks();
   state.activeOtps = loadStoredOtps();
   renderActiveOtps();
   ensureOtpPolling();

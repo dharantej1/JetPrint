@@ -114,7 +114,7 @@ describe('JetPrint Cloud Relay', () => {
     }>(ws);
 
     expect(reg.type).toBe('registered');
-    expect(reg.machine_id).toMatch(/^kiosk_/);
+    expect(reg.machine_id).toMatch(/^jp-[0-9a-f]{12}$/);
     expect(reg.auth_token).toMatch(/^tok_/);
     expect(reg.pricing.bwPerPagePaise).toBe(300);
     expect(reg.pricing.colorPerPagePaise).toBe(1500);
@@ -1611,5 +1611,100 @@ describe('JetPrint Cloud Relay', () => {
     expect(colorAllowedJob.amount_paise).toBe(2000);
 
     ws.close();
+  });
+
+  it('returns JSON instead of HTML for unknown /api routes and Multer upload errors', async () => {
+    const notFoundRes = await fetch(`${baseUrl}/api/does-not-exist`);
+    expect(notFoundRes.status).toBe(404);
+    expect(notFoundRes.headers.get('content-type')).toContain('application/json');
+    const notFoundBody = (await notFoundRes.json()) as { error: string };
+    expect(notFoundBody.error).toBe('API route not found');
+
+    const ws = await connectWs(wsUrl);
+    try {
+      ws.send(JSON.stringify({ type: 'register', machine_id: 'multer-err-kiosk' }));
+      await nextMessage(ws);
+
+      const testPdf = await makeTestPdf(1);
+      const tooManyForm = new FormData();
+      tooManyForm.append('machine_id', 'multer-err-kiosk');
+      for (let i = 0; i < 11; i++) {
+        tooManyForm.append(
+          'files',
+          new Blob([new Uint8Array(testPdf)], { type: 'application/pdf' }),
+          `doc-${i}.pdf`
+        );
+      }
+      const tooManyRes = await fetch(`${baseUrl}/api/jobs`, {
+        method: 'POST',
+        body: tooManyForm,
+      });
+      expect(tooManyRes.status).toBe(400);
+      expect(tooManyRes.headers.get('content-type')).toContain('application/json');
+      const tooManyBody = (await tooManyRes.json()) as { error: string };
+      expect(tooManyBody.error).toMatch(/10 files/i);
+    } finally {
+      ws.close();
+    }
+  });
+
+  it('keeps the exact same service link order on /upload and all service pages', async () => {
+    const expectedPaths = ['/about', '/pricing', '/delivery', '/contact', '/terms', '/privacy', '/refunds'];
+    const extractHrefs = (html: string, navClass: string): string[] => {
+      const navMatch = new RegExp(`<nav class="${navClass}"[^>]*>([\\s\\S]*?)</nav>`).exec(html);
+      expect(navMatch).not.toBeNull();
+      return Array.from(navMatch![1].matchAll(/href="([^"]+)"/g), (m) => m[1]);
+    };
+
+    const uploadHtml = await (await fetch(`${baseUrl}/upload`)).text();
+    expect(extractHrefs(uploadHtml, 'info-links')).toEqual(expectedPaths);
+
+    for (const p of expectedPaths) {
+      const pageRes = await fetch(`${baseUrl}${p}`);
+      expect(pageRes.status).toBe(200);
+      const pageHtml = await pageRes.text();
+      expect(extractHrefs(pageHtml, 'service-nav')).toEqual(expectedPaths);
+    }
+  });
+
+  it('preserves machine_id across service page header, nav, and inline body links', async () => {
+    const machineId = 'jp-123456abcdef';
+    const suffix = `?machine_id=${machineId}`;
+    const servicePaths = ['/about', '/pricing', '/delivery', '/contact', '/terms', '/privacy', '/refunds'];
+
+    const extractNavHrefs = (html: string): string[] => {
+      const navMatch = /<nav class="service-nav"[^>]*>([\s\S]*?)<\/nav>/.exec(html);
+      expect(navMatch).not.toBeNull();
+      return Array.from(navMatch![1].matchAll(/href="([^"]+)"/g), (m) => m[1]);
+    };
+
+    const contactWithIdRes = await fetch(`${baseUrl}/contact${suffix}`);
+    expect(contactWithIdRes.status).toBe(200);
+    const contactWithIdHtml = await contactWithIdRes.text();
+    expect(contactWithIdHtml).toContain(`href="/upload${suffix}"><img src="/jetprint.png"`);
+    expect(contactWithIdHtml).toContain(`href="/upload${suffix}">Start a print job</a>`);
+    expect(extractNavHrefs(contactWithIdHtml)).toEqual(servicePaths.map((p) => `${p}${suffix}`));
+
+    const termsWithIdHtml = await (await fetch(`${baseUrl}/terms${suffix}`)).text();
+    expect(termsWithIdHtml).toContain(`href="/pricing${suffix}"`);
+    expect(termsWithIdHtml).toContain(`href="/delivery${suffix}"`);
+    expect(termsWithIdHtml).toContain(`href="/refunds${suffix}"`);
+
+    const deliveryWithIdHtml = await (await fetch(`${baseUrl}/delivery${suffix}`)).text();
+    expect(deliveryWithIdHtml).toContain(`href="/contact${suffix}"`);
+
+    const contactCleanRes = await fetch(`${baseUrl}/contact`);
+    expect(contactCleanRes.status).toBe(200);
+    const contactCleanHtml = await contactCleanRes.text();
+    expect(contactCleanHtml).toContain('href="/upload"><img src="/jetprint.png"');
+    expect(contactCleanHtml).toContain('href="/upload">Start a print job</a>');
+    expect(extractNavHrefs(contactCleanHtml)).toEqual(servicePaths);
+    expect(contactCleanHtml).not.toContain('?machine_id=');
+
+    const termsCleanHtml = await (await fetch(`${baseUrl}/terms`)).text();
+    expect(termsCleanHtml).toContain('href="/pricing"');
+    expect(termsCleanHtml).toContain('href="/delivery"');
+    expect(termsCleanHtml).toContain('href="/refunds"');
+    expect(termsCleanHtml).not.toContain('?machine_id=');
   });
 });

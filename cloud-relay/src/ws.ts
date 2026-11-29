@@ -215,12 +215,13 @@ export class KioskWsHub {
       }
 
       case 'job_ack': {
-        if (ws.machineId) {
-          this.store.touchKiosk(ws.machineId);
+        const job = this.store.getJob(msg.job_id);
+        if (!ws.machineId || this.sockets.get(ws.machineId) !== ws || job?.machineId !== ws.machineId) {
+          this.send(ws, { type: 'error', code: 'JOB_NOT_FOUND', message: 'Job not found for this connection' });
+          return;
         }
-        if (msg.job_id) {
-          this.store.acknowledgeJob(msg.job_id);
-        }
+        this.store.touchKiosk(ws.machineId);
+        this.store.acknowledgeJob(job.jobId);
         break;
       }
 

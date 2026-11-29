@@ -79,9 +79,9 @@ export class RelayStore {
     if (cleanPreferred) {
       machineId = cleanPreferred;
     } else {
-      machineId = `kiosk_${crypto.randomBytes(4).toString('hex')}`;
+      machineId = `jp-${crypto.randomBytes(6).toString('hex')}`;
       while (this.kiosks.has(machineId)) {
-        machineId = `kiosk_${crypto.randomBytes(4).toString('hex')}`;
+        machineId = `jp-${crypto.randomBytes(6).toString('hex')}`;
       }
     }
 
@@ -305,7 +305,7 @@ export class RelayStore {
       this.jobs.get(jobIdOrOrderId) ?? this.getJobByOrderId(jobIdOrOrderId);
     if (!job) return undefined;
 
-    if (job.status === 'paid' || job.status === 'dispatched') {
+    if (job.paidAt !== undefined || job.otp) {
       return { job, newlyPaid: false };
     }
 
