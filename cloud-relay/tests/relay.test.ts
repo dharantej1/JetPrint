@@ -1681,7 +1681,8 @@ describe('JetPrint Cloud Relay', () => {
     const contactWithIdRes = await fetch(`${baseUrl}/contact${suffix}`);
     expect(contactWithIdRes.status).toBe(200);
     const contactWithIdHtml = await contactWithIdRes.text();
-    expect(contactWithIdHtml).toContain(`href="/upload${suffix}"><img src="/jetprint.png"`);
+    expect(contactWithIdHtml).toContain(`href="/upload${suffix}"><img class="brand-logo" src="/jetprint.png"`);
+    expect(contactWithIdHtml).toContain('<p class="subtitle">Self-Service Cloud Print</p>');
     expect(contactWithIdHtml).toContain(`href="/upload${suffix}">Start a print job</a>`);
     expect(extractNavHrefs(contactWithIdHtml)).toEqual(servicePaths.map((p) => `${p}${suffix}`));
 
@@ -1696,7 +1697,7 @@ describe('JetPrint Cloud Relay', () => {
     const contactCleanRes = await fetch(`${baseUrl}/contact`);
     expect(contactCleanRes.status).toBe(200);
     const contactCleanHtml = await contactCleanRes.text();
-    expect(contactCleanHtml).toContain('href="/upload"><img src="/jetprint.png"');
+    expect(contactCleanHtml).toContain('href="/upload"><img class="brand-logo" src="/jetprint.png"');
     expect(contactCleanHtml).toContain('href="/upload">Start a print job</a>');
     expect(extractNavHrefs(contactCleanHtml)).toEqual(servicePaths);
     expect(contactCleanHtml).not.toContain('?machine_id=');

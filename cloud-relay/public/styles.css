@@ -950,8 +950,9 @@ a { color: var(--primary); text-underline-offset: .2em; }
 input::placeholder { color: #596879; opacity: 1; }
 .topbar { padding-block: 4px 18px; border-bottom: 1px solid var(--border); margin-bottom: clamp(18px, 3vw, 40px); }
 .brand-logo, .brand-link img { border-radius: 8px; }
-.brand h1, .brand-link { font-size: 1.4rem; font-weight: 750; letter-spacing: -.045em; }
+.brand h1, .brand-title { font-size: 1.4rem; font-weight: 750; letter-spacing: -.045em; line-height: 1.15; display: block; }
 .brand-link { display: inline-flex; align-items: center; gap: 10px; color: var(--text); text-decoration: none; }
+.brand-link .subtitle { font-weight: 400; letter-spacing: normal; }
 .card { padding: clamp(16px, 2.6vw, 32px); }
 .card h2 { letter-spacing: -.035em; font-size: clamp(1.2rem, 2vw, 1.65rem); line-height: 1.2; }
 #machineLookupCard { width: 100%; display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, .8fr); padding: 0; overflow: hidden; }

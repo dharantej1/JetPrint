@@ -44,7 +44,7 @@ export function servicePages(): Router {
       res.type('html').send(`<!doctype html>
       <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
       <title>${page.title} | JetPrint</title><link rel="stylesheet" href="/styles.css"></head>
-      <body><div class="app-shell"><header class="topbar"><a class="brand-link" href="/upload${suffix}"><img src="/jetprint.png" width="38" height="38" alt="">JetPrint</a><a href="/upload${suffix}">Start a print job</a></header>
+      <body><div class="app-shell"><header class="topbar"><a class="brand brand-link" href="/upload${suffix}"><img class="brand-logo" src="/jetprint.png" width="38" height="38" alt=""><div><span class="brand-title">JetPrint</span><p class="subtitle">Self-Service Cloud Print</p></div></a><a href="/upload${suffix}">Start a print job</a></header>
       <main class="service-layout"><article class="service-article"><h1>${page.title}</h1>${body}</article><nav class="service-nav" aria-label="Service information">${nav}</nav></main></div></body></html>`);
     });
   }
