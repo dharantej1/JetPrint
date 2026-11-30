@@ -181,6 +181,7 @@ const KioskApp: React.FC = () => {
   selectedDateRef.current = selectedDate;
   const relayConnectedRef = useRef(kioskState.relayConnected);
   relayConnectedRef.current = kioskState.relayConnected;
+  const relayEventReceivedRef = useRef(false);
 
   // Updater state
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -392,19 +393,45 @@ const KioskApp: React.FC = () => {
 
   const loadState = useCallback(async () => {
     try {
-      const [state, configuredPrinters] = await Promise.all([
-        getKioskState(),
-        getConfiguredPrinters().catch(() => [] as ConfiguredPrinter[]),
-      ]);
-      setKioskState((_prev) => ({ ...state, configuredPrinters }));
+      const state = await getKioskState();
+      setKioskState((prev) => ({
+        ...state,
+        configuredPrinters: state.configuredPrinters ?? prev.configuredPrinters,
+        ...(relayEventReceivedRef.current
+          ? {
+              relayConnected: prev.relayConnected,
+              relayStatus: prev.relayStatus,
+              relayMessage: prev.relayMessage,
+              relayAuthError: prev.relayAuthError,
+            }
+          : {}),
+      }));
       const isRushActive =
         state.kioskMode === "owner" && Boolean(state.rushMode || state.rushHourAutoPrint);
       setRushHourEnabled(isRushActive);
-      setRelayStatus(state.relayStatus);
-      setRelayMessage(state.relayMessage);
-      setRelayAuthError(state.relayAuthError);
+      if (!relayEventReceivedRef.current) {
+        setRelayStatus(state.relayStatus);
+        setRelayMessage(state.relayMessage);
+        setRelayAuthError(state.relayAuthError);
+      }
+
+      // Decouple printer enumeration so initial kioskState is applied immediately
+      getConfiguredPrinters()
+        .then((configuredPrinters) => {
+          setKioskState((prev) => ({ ...prev, configuredPrinters }));
+        })
+        .catch(() => {
+          setKioskState((prev) => ({
+            ...prev,
+            configuredPrinters: prev.configuredPrinters ?? [],
+          }));
+        });
+
       if (state.kioskMode === "owner") {
-        if (state.relayConnected) {
+        const isRelayConnected = relayEventReceivedRef.current
+          ? relayConnectedRef.current
+          : state.relayConnected;
+        if (isRelayConnected) {
           await syncActiveJobs().catch(() => {});
         }
         const nextJobs = await listJobs(undefined, selectedDateRef.current ?? undefined);
@@ -432,48 +459,56 @@ const KioskApp: React.FC = () => {
     let active = true;
     let unlisteners: Array<() => void> = [];
 
-    listenKioskEvents({
-      onJobReceived: (incomingJob) => {
-        if (kioskModeRef.current === "owner") {
-          refreshJobsRef.current();
-          // Handle Rush Hour Auto-Print: automatically queue incoming jobs upon the 'job-received' event
-          if (rushHourRef.current && incomingJob) {
-            console.log(
-              "⚡ Rush Hour Auto-Print: automatically queueing incoming job",
-              incomingJob.id,
-              incomingJob.otp
-            );
-            enqueueJobForPrintRef.current(incomingJob);
-          }
-        }
-      },
-      onRelayStatus: (event) => {
-        relayConnectedRef.current = event.connected;
-        setRelayStatus(event.status);
-        setRelayMessage(event.message);
-        setRelayAuthError(event.authError);
-        setKioskState((prev) => ({
-          ...prev,
-          relayConnected: event.connected,
-          relayStatus: event.status,
-          relayMessage: event.message,
-          relayAuthError: event.authError,
-        }));
-        if (event.connected && kioskModeRef.current === "owner") {
-          refreshJobsRef.current();
-        }
-      },
-    })
-      .then((fns) => {
+    const init = async () => {
+      try {
+        const fns = await listenKioskEvents({
+          onJobReceived: (incomingJob) => {
+            if (kioskModeRef.current === "owner") {
+              refreshJobsRef.current();
+              // Handle Rush Hour Auto-Print: automatically queue incoming jobs upon the 'job-received' event
+              if (rushHourRef.current && incomingJob) {
+                console.log(
+                  "⚡ Rush Hour Auto-Print: automatically queueing incoming job",
+                  incomingJob.id,
+                  incomingJob.otp
+                );
+                enqueueJobForPrintRef.current(incomingJob);
+              }
+            }
+          },
+          onRelayStatus: (event) => {
+            relayEventReceivedRef.current = true;
+            relayConnectedRef.current = event.connected;
+            setRelayStatus(event.status);
+            setRelayMessage(event.message);
+            setRelayAuthError(event.authError);
+            setKioskState((prev) => ({
+              ...prev,
+              relayConnected: event.connected,
+              relayStatus: event.status,
+              relayMessage: event.message,
+              relayAuthError: event.authError,
+            }));
+            if (event.connected && kioskModeRef.current === "owner") {
+              refreshJobsRef.current();
+            }
+          },
+        });
         if (!active) {
           fns.forEach((fn) => fn());
-        } else {
-          unlisteners = fns;
+          return;
         }
-      })
-      .catch(() => {});
+        unlisteners = fns;
+      } catch {
+        // Ignore listener registration errors and still load initial state
+      }
 
-    loadState();
+      if (active) {
+        loadState();
+      }
+    };
+
+    void init();
     getAppVersion().then(setCurrentVersion).catch(() => {});
 
     // Delay background update check slightly on startup so OS network/DNS is ready
