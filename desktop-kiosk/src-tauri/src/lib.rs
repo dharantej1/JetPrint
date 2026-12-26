@@ -3,6 +3,7 @@ pub mod db;
 pub mod logger;
 pub mod machine_id;
 pub mod models;
+mod payments;
 pub mod printer;
 pub mod security;
 pub mod storage;
@@ -81,7 +82,7 @@ pub fn run() {
             let cleanup_relay = relay.clone();
             tauri::async_runtime::spawn(async move {
                 loop {
-                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
                     let current_db = cleanup_storage.db();
                     let jobs_dir = cleanup_storage.jobs_dir();
                     let _ = cleanup_expired_job_files(
@@ -103,10 +104,12 @@ pub fn run() {
                 pending_update: Arc::new(std::sync::Mutex::new(None)),
             });
 
+            payments::spawn_worker(storage.clone(), relay.clone());
             spawn_relay_loop(app.handle().clone(), storage, relay, logger);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            payments::test_razorpay_keys,
             get_kiosk_state,
             complete_first_run,
             verify_owner_password,

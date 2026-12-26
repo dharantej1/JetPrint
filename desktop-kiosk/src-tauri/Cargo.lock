@@ -1432,6 +1432,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hmac"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
+dependencies = [
+ "digest",
+]
+
+[[package]]
 name = "html5ever"
 version = "0.39.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1774,10 +1783,13 @@ dependencies = [
  "chrono",
  "dirs 5.0.1",
  "futures-util",
+ "hex",
+ "hmac",
  "machine-uid",
  "printers",
  "rand 0.8.8",
  "reqwest 0.12.28",
+ "ring",
  "rusqlite",
  "semver",
  "serde",

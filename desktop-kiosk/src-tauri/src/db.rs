@@ -33,7 +33,7 @@ pub fn current_exe_fingerprint() -> String {
 }
 
 pub struct Database {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
 }
 
 impl Database {
@@ -45,6 +45,12 @@ impl Database {
         }
         let conn = Connection::open(path)
             .map_err(|e| format!("Failed to open SQLite database: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("Failed to restrict SQLite permissions: {e}"))?;
+        }
         let db = Self {
             conn: Mutex::new(conn),
         };
@@ -116,6 +122,8 @@ impl Database {
             "#,
         )
         .map_err(|e| format!("Failed to initialize SQLite schema: {e}"))?;
+
+        crate::payments::migrate(&conn).map_err(|e| format!("Payment migration failed: {e}"))?;
 
         let (has_exe_fingerprint, has_paper_sizes, has_rush_mode, has_supports_color): (bool, bool, bool, bool) = conn
             .prepare("PRAGMA table_info(app_config)")
@@ -224,9 +232,10 @@ impl Database {
             }
         }
 
-        // Recover any jobs left in 'printing' state from an unexpected crash or restart back to 'pending'
+        // Interrupted paid prints require owner review, including after a crash.
         let _ = conn.execute(
-            "UPDATE print_jobs SET status = 'pending' WHERE status = 'printing'",
+            "UPDATE print_jobs SET status = CASE WHEN razorpay_payment_id IS NULL THEN 'pending'
+             ELSE 'failed' END WHERE status = 'printing'",
             [],
         );
 
@@ -239,7 +248,8 @@ impl Database {
             r#"
             SELECT machine_id, relay_url, auth_token, password_hash, recovery_phrase_hash,
                    bw_price_paise, color_price_paise, default_printer, kiosk_mode, setup_complete,
-                   exe_fingerprint, supported_paper_sizes, rush_mode, supports_color
+                   exe_fingerprint, supported_paper_sizes, rush_mode, supports_color,
+                   razorpay_key_id, razorpay_key_secret_enc IS NOT NULL, session_timeout_minutes
             FROM app_config WHERE id = 1
             "#,
             [],
@@ -268,6 +278,9 @@ impl Database {
                     exe_fingerprint: row.get(10)?,
                     rush_mode: rush_int != 0,
                     supports_color: supports_color_int != 0,
+                    razorpay_key_id: row.get(14)?,
+                    has_razorpay_secret: row.get(15)?,
+                    session_timeout_minutes: row.get(16)?,
                 })
             },
         )
@@ -348,24 +361,24 @@ impl Database {
         let mut stmt = conn
             .prepare(
                 r#"
-                SELECT id, otp, files_json, copies, color, status, created_at, printed_at
+                SELECT id, otp, files_json, copies, color, status, created_at, printed_at, razorpay_payment_id IS NOT NULL
                 FROM print_jobs
-                WHERE status IN ('pending', 'printing', 'failed')
+                WHERE (razorpay_payment_id IS NULL AND status IN ('pending','failed'))
+                   OR (status IN ('pending','awaiting_dispatch') AND expires_at <= ?1)
                 "#,
             )
             .map_err(|e| format!("Failed to prepare find_expired_jobs: {e}"))?;
 
         let rows = stmt
-            .query_map([], Self::row_to_job)
+            .query_map([Utc::now().timestamp_millis()], |row| Ok((Self::row_to_job(row)?, row.get::<_, bool>(8)?)))
             .map_err(|e| format!("Failed to query expired jobs: {e}"))?;
 
         let mut expired = Vec::new();
         for row in rows {
-            let job = row.map_err(|e| format!("Failed to decode job row: {e}"))?;
-            if let Ok(dt) = DateTime::parse_from_rfc3339(&job.created_at) {
-                if dt.with_timezone(&Utc) <= cutoff_utc {
-                    expired.push(job);
-                }
+            let (job, paid) = row.map_err(|e| format!("Failed to decode job row: {e}"))?;
+            if paid || DateTime::parse_from_rfc3339(&job.created_at)
+                .is_ok_and(|dt| dt.with_timezone(&Utc) <= cutoff_utc) {
+                expired.push(job);
             }
         }
         Ok(expired)
@@ -398,7 +411,10 @@ impl Database {
                     setup_complete = 0,
                     exe_fingerprint = ?2,
                     rush_mode = 0,
-                    supports_color = 1
+                    supports_color = 1,
+                    razorpay_key_id = NULL,
+                    razorpay_key_secret_enc = NULL,
+                    session_timeout_minutes = 60
                 WHERE id = 1
                 "#,
                 params![new_machine_id, fingerprint],
@@ -412,6 +428,22 @@ impl Database {
 
     pub fn update_settings(&self, input: &UpdateSettingsInput) -> Result<AppConfig, String> {
         let current = self.get_config()?;
+        let timeout = input.session_timeout_minutes.unwrap_or(current.session_timeout_minutes);
+        if !(1..=1440).contains(&timeout) {
+            return Err("Print session must last between 1 and 1440 minutes".into());
+        }
+        let key_id = input.razorpay_key_id.as_deref().map(str::trim)
+            .or(current.razorpay_key_id.as_deref()).filter(|id| !id.is_empty());
+        let secret = input.razorpay_key_secret.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if secret.is_some() && key_id.is_none() {
+            return Err("Enter a Razorpay key ID".into());
+        }
+        if key_id.is_some() && secret.is_none() && (key_id != current.razorpay_key_id.as_deref() || !current.has_razorpay_secret) {
+            return Err("Enter the matching secret for this key ID".into());
+        }
+        let encrypted = key_id.zip(secret)
+            .map(|(id, value)| crate::payments::encrypt(id, value))
+            .transpose()?;
         let relay_url = input
             .relay_url
             .as_ref()
@@ -456,7 +488,10 @@ impl Database {
                     kiosk_mode = ?6,
                     supported_paper_sizes = ?7,
                     rush_mode = ?8,
-                    supports_color = ?9
+                    supports_color = ?9,
+                    razorpay_key_id = ?10,
+                    razorpay_key_secret_enc = CASE WHEN ?10 IS NULL THEN NULL ELSE COALESCE(?11, razorpay_key_secret_enc) END,
+                    session_timeout_minutes = ?12
                 WHERE id = 1
                 "#,
                 params![
@@ -469,6 +504,7 @@ impl Database {
                     supported_paper_sizes_json,
                     if rush_mode { 1i64 } else { 0i64 },
                     if supports_color { 1i64 } else { 0i64 },
+                    key_id, encrypted, timeout,
                 ],
             )
             .map_err(|e| format!("Failed to update settings: {e}"))?;
@@ -614,11 +650,15 @@ impl Database {
         let files_json = serde_json::to_string(&job.files)
             .map_err(|e| format!("Failed to serialize job files: {e}"))?;
         let conn = self.conn.lock().map_err(|e| format!("DB lock poisoned: {e}"))?;
-        conn.execute(
+        let changed = conn.execute(
             r#"
-            INSERT OR REPLACE INTO print_jobs (
+            INSERT INTO print_jobs (
                 id, otp, files_json, copies, color, status, created_at, printed_at
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(id) DO UPDATE SET otp=excluded.otp, files_json=excluded.files_json,
+                copies=excluded.copies, color=excluded.color, status='pending'
+            WHERE print_jobs.status IN ('awaiting_dispatch','pending')
+              AND (expires_at IS NULL OR expires_at > ?9)
             "#,
             params![
                 job.id,
@@ -628,10 +668,11 @@ impl Database {
                 if job.color { 1i64 } else { 0i64 },
                 job.status.as_str(),
                 job.created_at,
-                job.printed_at,
+                job.printed_at, Utc::now().timestamp_millis(),
             ],
         )
         .map_err(|e| format!("Failed to insert print job: {e}"))?;
+        if changed == 0 { return Err("Job is no longer available".into()); }
         Ok(())
     }
 
@@ -674,16 +715,19 @@ impl Database {
             None
         };
         let conn = self.conn.lock().map_err(|e| format!("DB lock poisoned: {e}"))?;
-        conn.execute(
+        let changed = conn.execute(
             r#"
             UPDATE print_jobs
             SET status = ?1,
                 printed_at = COALESCE(?2, printed_at)
-            WHERE id = ?3
+            WHERE id = ?3 AND status NOT IN ('pending_refund','refunded','expired','cancelled')
+              AND (?1 != 'printing' OR (status IN ('pending','failed')
+                AND (status = 'failed' OR expires_at IS NULL OR expires_at > ?4)))
             "#,
-            params![status.as_str(), printed_at, id],
+            params![status.as_str(), printed_at, id, Utc::now().timestamp_millis()],
         )
         .map_err(|e| format!("Failed to update job status: {e}"))?;
+        if changed == 0 { return Err("Job expired or no longer available".into()); }
         Ok(())
     }
 
@@ -706,6 +750,7 @@ impl Database {
                     r#"
                     SELECT id, otp, files_json, copies, color, status, created_at, printed_at
                     FROM print_jobs
+                    WHERE status NOT IN ('pending_payment','awaiting_dispatch')
                     ORDER BY created_at DESC
                     "#,
                 )
@@ -734,6 +779,7 @@ impl Database {
                     r#"
                     SELECT id, otp, files_json, copies, color, status, created_at, printed_at
                     FROM print_jobs
+                    WHERE status NOT IN ('pending_payment','awaiting_dispatch')
                     ORDER BY created_at DESC
                     LIMIT ?1
                     "#,
@@ -800,6 +846,7 @@ mod tests {
                 kiosk_mode: Some(KioskMode::Owner),
                 rush_mode: Some(true),
                 supports_color: None,
+                ..Default::default()
             })
             .expect("update_settings");
         assert_eq!(settings.relay_url, "https://relay.example.com");
@@ -832,6 +879,7 @@ mod tests {
                 kiosk_mode: None,
                 rush_mode: None,
                 supports_color: None,
+                ..Default::default()
             })
             .expect("update_settings");
 
@@ -851,6 +899,7 @@ mod tests {
             kiosk_mode: None,
             rush_mode: None,
             supports_color: None,
+            ..Default::default()
         })
         .expect("set relay_url");
         db.update_auth_token(Some("tok_keep")).expect("set token");
@@ -865,6 +914,7 @@ mod tests {
                 kiosk_mode: None,
                 rush_mode: None,
                 supports_color: None,
+                ..Default::default()
             })
             .expect("update_settings same relay");
 
@@ -888,6 +938,7 @@ mod tests {
                 kiosk_mode: None,
                 rush_mode: None,
                 supports_color: None,
+                ..Default::default()
             })
             .expect("update supported_paper_sizes");
         assert_eq!(
@@ -1017,6 +1068,7 @@ mod tests {
             kiosk_mode: Some(KioskMode::Owner),
             rush_mode: None,
             supports_color: None,
+            ..Default::default()
         })
         .expect("update_settings");
         db.insert_job(&PrintJob {
@@ -1075,6 +1127,7 @@ mod tests {
                 kiosk_mode: None,
                 rush_mode: None,
                 supports_color: Some(false),
+                ..Default::default()
             })
             .expect("update supports_color");
         assert!(!updated.supports_color);
@@ -1092,6 +1145,7 @@ mod tests {
                 kiosk_mode: None,
                 rush_mode: None,
                 supports_color: Some(true),
+                ..Default::default()
             })
             .expect("re-enable supports_color");
         assert!(re_enabled.supports_color);

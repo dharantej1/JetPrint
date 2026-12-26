@@ -4,6 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
   <title>JetPrint | Print &amp; pay</title>
+  <link rel="icon" type="image/png" href="/jetprint.png" />
+  <link rel="apple-touch-icon" href="/jetprint.png" />
   <link rel="stylesheet" href="/styles.css" />
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" defer></script>
 </head>
@@ -64,7 +66,7 @@
 
       <!-- Error / Offline banner -->
       <div class="banner banner-warn" id="kioskOfflineBanner" hidden>
-        This kiosk is offline. You can upload and pay now, but collection depends on the kiosk reconnecting before the job expires.
+        This kiosk is offline. Wait for it to reconnect before paying.
       </div>
       <div class="banner banner-error" role="alert" id="errorBanner" hidden></div>
 
@@ -202,19 +204,18 @@
       </section>
 
       <!-- Step 2: Payment (Dev Mode or Waiting for Razorpay) -->
-      <section class="card" id="paymentSection" hidden>
-        <h2>Complete Payment</h2>
-        <p class="muted" id="paymentSummary"></p>
+      <section class="card" id="paymentSection" aria-label="Payment options" hidden>
         <div id="devPayBox" class="dev-box" hidden>
+          <h2>Complete Payment</h2>
+          <p class="muted" id="paymentSummary"></p>
           <p class="dev-badge">DEV / TEST MODE</p>
-          <p class="muted">Razorpay keys are not configured. Simulate a UPI Intent payment below:</p>
+          <p class="muted">Dev Mode is enabled. Simulate a UPI Intent payment below:</p>
           <button type="button" class="btn btn-primary btn-lg" id="devPayBtn">
             Simulate UPI Payment (GPay / PhonePe / Paytm)
           </button>
         </div>
         <div id="razorpayWaitingBox" hidden>
-          <p class="muted">Waiting for Razorpay UPI confirmation…</p>
-          <button type="button" class="btn btn-secondary" id="reopenRazorpayBtn">
+          <button type="button" class="btn btn-primary btn-lg" id="reopenRazorpayBtn">
             Reopen UPI Checkout
           </button>
         </div>

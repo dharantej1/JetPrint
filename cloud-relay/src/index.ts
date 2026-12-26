@@ -8,7 +8,7 @@ async function main(): Promise<void> {
     `[JetPrint Cloud Relay] listening on http://localhost:${port} (ws://localhost:${port}/ws)`
   );
   console.log(
-    `[JetPrint Cloud Relay] mode=${server.config.devMode ? 'DEV_FALLBACK' : 'RAZORPAY_LIVE'}`
+    `[JetPrint Cloud Relay] mode=${server.config.devMode ? 'DEV_SIMULATION' : 'KIOSK_PAYMENTS'}`
   );
 
   const shutdown = async () => {

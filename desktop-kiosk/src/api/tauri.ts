@@ -38,6 +38,10 @@ export async function resetPasswordWithPhrase(
   });
 }
 
+export async function testRazorpayKeys(keyId: string, keySecret: string): Promise<void> {
+  return invoke("test_razorpay_keys", { keyId, keySecret });
+}
+
 export async function updateSettings(
   settings: UpdateSettingsInput
 ): Promise<KioskState> {

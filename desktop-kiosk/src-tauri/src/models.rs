@@ -31,6 +31,10 @@ pub enum JobStatus {
     Printed,
     Failed,
     Expired,
+    PendingPayment,
+    AwaitingDispatch,
+    PendingRefund,
+    Refunded,
     Cancelled,
 }
 
@@ -42,6 +46,10 @@ impl JobStatus {
             JobStatus::Printed => "printed",
             JobStatus::Failed => "failed",
             JobStatus::Expired => "expired",
+            JobStatus::PendingPayment => "pending_payment",
+            JobStatus::AwaitingDispatch => "awaiting_dispatch",
+            JobStatus::PendingRefund => "pending_refund",
+            JobStatus::Refunded => "refunded",
             JobStatus::Cancelled => "cancelled",
         }
     }
@@ -52,6 +60,10 @@ impl JobStatus {
             "printed" => JobStatus::Printed,
             "failed" => JobStatus::Failed,
             "expired" => JobStatus::Expired,
+            "pending_payment" => JobStatus::PendingPayment,
+            "awaiting_dispatch" => JobStatus::AwaitingDispatch,
+            "pending_refund" => JobStatus::PendingRefund,
+            "refunded" => JobStatus::Refunded,
             "cancelled" => JobStatus::Cancelled,
             _ => JobStatus::Pending,
         }
@@ -131,6 +143,9 @@ pub fn default_supported_paper_sizes() -> Vec<String> {
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
+    pub razorpay_key_id: Option<String>,
+    pub has_razorpay_secret: bool,
+    pub session_timeout_minutes: i64,
     pub machine_id: String,
     pub relay_url: String,
     pub auth_token: Option<String>,
@@ -161,6 +176,9 @@ pub enum RelayConnectionStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KioskState {
+    pub razorpay_key_id: Option<String>,
+    pub has_razorpay_secret: bool,
+    pub session_timeout_minutes: i64,
     pub machine_id: String,
     pub relay_url: String,
     pub qr_relay_url: String,
@@ -190,9 +208,12 @@ pub struct CompleteFirstRunResult {
     pub state: KioskState,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateSettingsInput {
+    pub razorpay_key_id: Option<String>,
+    pub razorpay_key_secret: Option<String>,
+    pub session_timeout_minutes: Option<i64>,
     pub relay_url: Option<String>,
     pub bw_price_paise: Option<i64>,
     pub color_price_paise: Option<i64>,

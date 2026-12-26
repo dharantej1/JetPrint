@@ -1,21 +1,30 @@
+import { randomUUID } from 'node:crypto';
 import type { Server as HttpServer } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { RelayConfig } from './config.js';
 import type { RelayStore } from './store.js';
 import type {
   KioskToRelayMessage,
+  PaymentRequest,
+  PaymentResult,
   PrintJobRecord,
   RelayToKioskMessage,
 } from './types.js';
 
 interface ExtendedWebSocket extends WebSocket {
   isAlive: boolean;
+  paymentsReady?: boolean;
   machineId?: string;
 }
 
 export class KioskWsHub {
   private wss: WebSocketServer;
   private sockets = new Map<string, ExtendedWebSocket>();
+  private requests = new Map<string, {
+    ws: ExtendedWebSocket;
+    jobId: string;
+    finish: (result?: PaymentResult) => void;
+  }>();
   private heartbeatTimer: NodeJS.Timeout;
 
   constructor(
@@ -37,10 +46,13 @@ export class KioskWsHub {
       });
 
       extWs.on('message', (raw) => {
-        this.handleMessage(extWs, raw.toString('utf8'));
+        void this.handleMessage(extWs, raw.toString('utf8')).catch(console.error);
       });
 
       extWs.on('close', () => {
+        for (const pending of this.requests.values()) {
+          if (pending.ws === extWs) pending.finish();
+        }
         if (extWs.machineId && this.sockets.get(extWs.machineId) === extWs) {
           this.sockets.delete(extWs.machineId);
           this.store.setKioskOffline(extWs.machineId);
@@ -60,6 +72,30 @@ export class KioskWsHub {
       }
     }, 30_000);
     this.heartbeatTimer.unref();
+  }
+
+  paymentsReady(machineId: string): boolean {
+    const ws = this.sockets.get(machineId);
+    return ws?.readyState === WebSocket.OPEN && ws.paymentsReady === true;
+  }
+
+  paymentRequest(machineId: string, request: PaymentRequest): Promise<PaymentResult> {
+    const ws = this.sockets.get(machineId);
+    if (!ws || !this.paymentsReady(machineId)) {
+      return Promise.reject(new Error('Kiosk is offline or payments are unavailable.'));
+    }
+    const id = randomUUID();
+    return new Promise((resolve, reject) => {
+      const finish = (result?: PaymentResult) => {
+        clearTimeout(timer);
+        this.requests.delete(id);
+        if (result) resolve(result);
+        else reject(new Error('Kiosk payment request timed out or disconnected.'));
+      };
+      const timer = setTimeout(finish, 12_000);
+      this.requests.set(id, { ws, jobId: request.job_id, finish });
+      this.send(ws, { ...request, request_id: id });
+    });
   }
 
   private send(ws: WebSocket, msg: RelayToKioskMessage): void {
@@ -84,7 +120,7 @@ export class KioskWsHub {
     }
   }
 
-  private handleMessage(ws: ExtendedWebSocket, rawText: string): void {
+  private async handleMessage(ws: ExtendedWebSocket, rawText: string): Promise<void> {
     let msg: KioskToRelayMessage;
     try {
       msg = JSON.parse(rawText) as KioskToRelayMessage;
@@ -106,8 +142,39 @@ export class KioskWsHub {
       return;
     }
 
+    if ((msg.type === 'auth' && (typeof msg.machine_id !== 'string' ||
+          typeof msg.auth_token !== 'string' || !msg.auth_token.trim())) ||
+        (msg.type === 'register' && msg.machine_id !== undefined && typeof msg.machine_id !== 'string')) {
+      this.send(ws, { type: 'error', code: 'AUTH_FAILED', message: 'Invalid kiosk identity or token' });
+      return;
+    }
+
+    if (ws.machineId && (this.sockets.get(ws.machineId) !== ws ||
+        msg.type === 'auth' || msg.type === 'register')) return;
+
     switch (msg.type) {
+      case 'payment_result': {
+        const pending = this.requests.get(msg.request_id);
+        if (pending?.ws === ws && pending.jobId === msg.job_id) pending.finish(msg);
+        break;
+      }
+      case 'payment_captured': {
+        const job = this.store.getJob(msg.job_id);
+        if (!ws.machineId || !job || job.machineId !== ws.machineId ||
+            job.orderId !== msg.order_id || !msg.payment_id ||
+            !Number.isSafeInteger(msg.expires_at) || this.config.devMode) return;
+        const result = this.store.markJobPaidAndGenerateOtp(job.jobId, msg.payment_id, undefined, msg.expires_at);
+        if (result && !job.acknowledged && ['paid', 'dispatched'].includes(job.status)) {
+          this.dispatchJob(job);
+        }
+        break;
+      }
       case 'register': {
+        if (msg.machine_id && this.store.getKiosk(msg.machine_id.trim())) {
+          this.send(ws, { type: 'error', code: 'AUTH_FAILED', message: 'Use the saved kiosk token' });
+          return;
+        }
+        ws.paymentsReady = msg.payments_ready === true;
         const supported = (msg as any).supportedPaperSizes ?? (msg as any).supported_paper_sizes;
         const supportsColor = (msg as any).supportsColor ?? (msg as any).supports_color;
         const kiosk = this.store.registerKiosk(msg.machine_id, msg.pricing, supported, supportsColor);
@@ -144,6 +211,7 @@ export class KioskWsHub {
           });
           return;
         }
+        ws.paymentsReady = msg.payments_ready === true;
         this.attachSocket(result.kiosk.machineId, ws);
         this.send(ws, {
           type: 'auth_ok',
@@ -235,7 +303,11 @@ export class KioskWsHub {
           return;
         }
         this.store.touchKiosk(ws.machineId);
-        const job = this.store.getJob(msg.job_id);
+        if (typeof msg.job_id !== 'string') return;
+        const refund = msg.status === 'refunded' || msg.status === 'pending_refund';
+        if (msg.status === 'refunded' && (typeof msg.refund_id !== 'string' || !msg.refund_id)) return;
+        const job = this.store.getJob(msg.job_id) ?? (refund && msg.amount_paise
+          ? this.store.recoverRefund(ws.machineId, msg.job_id, msg.amount_paise) : undefined);
         if (!job || job.machineId !== ws.machineId) {
           this.send(ws, {
             type: 'error',
@@ -244,14 +316,15 @@ export class KioskWsHub {
           });
           return;
         }
-        if (
-          msg.status === 'printing' ||
-          msg.status === 'printed' ||
-          msg.status === 'failed' ||
-          msg.status === 'cancelled'
-        ) {
+        if (['printing', 'printed', 'failed', 'cancelled', 'expired', 'pending_refund', 'refunded'].includes(msg.status)) {
+          if (refund && msg.amount_paise !== undefined && msg.amount_paise !== job.amountPaise) return;
           this.store.acknowledgeJob(msg.job_id);
-          this.store.updateJobStatus(msg.job_id, msg.status, msg.error);
+          await this.store.updateJobStatus(msg.job_id, msg.status, msg.error, msg.refund_id);
+          if (msg.status === 'refunded' && msg.refund_id && job.refundId === msg.refund_id) {
+            const ack = { type: 'refund_ack' as const, job_id: msg.job_id, refund_id: msg.refund_id };
+            await this.store.receipts.save(job);
+            this.send(ws, ack);
+          }
         }
         break;
       }
@@ -281,7 +354,7 @@ export class KioskWsHub {
       return false;
     }
 
-    if (!job.otp) {
+    if (!job.otp || (job.expiresAt && job.expiresAt <= Date.now())) {
       return false;
     }
 
@@ -311,6 +384,7 @@ export class KioskWsHub {
 
   close(): void {
     clearInterval(this.heartbeatTimer);
+    for (const client of this.wss.clients) client.terminate();
     this.wss.close();
   }
 }

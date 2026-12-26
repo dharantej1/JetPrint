@@ -14,7 +14,7 @@
 - [2. Storage Location, Reinstalling & Upgrading](#2-storage-location-reinstalling--upgrading)
   - [Storage Directory Structure](#storage-directory-structure)
   - ["Keep Previous Data" vs "Start Fresh"](#keep-previous-data-vs-start-fresh)
-- [3. First-Run Setup Wizard (3 Steps)](#3-first-run-setup-wizard-3-steps)
+- [3. First-Run Setup Wizard (5 Steps)](#3-first-run-setup-wizard-3-steps)
 - [4. Understanding the Connection Status Pill](#4-understanding-the-connection-status-pill)
 - [5. Dedicated Owner Settings Workspace](#5-dedicated-owner-settings-workspace)
 - [6. Printers & Multi-Printer Pools (Managing 10–20+ Printers)](#6-printers--multi-printer-pools-managing-1020-printers)
@@ -148,7 +148,7 @@ JetPrint stores all local application data, print files, and diagnostics in a de
 - **Default Location**: `~/Documents/JetPrint KIOSK` (or your operating system's standard Documents directory).
 - **Contents**:
   - `jetprint.db` (and SQLite `-wal` / `-shm`): Local database storing Machine ID, password hash, recovery phrase hash, shop settings, pricing, and job history.
-  - `jobs/`: Temporary storage for downloaded customer print documents (PDFs and images). Job files are automatically purged after 48 hours to conserve disk space, while job records remain in the database.
+  - `jobs/`: Temporary storage for downloaded customer print documents (PDFs and images). Paid job files are removed on printing, cancellation or session expiry.
   - `logs/jetprint.log`: Rolling diagnostic log file capturing WebSocket connectivity, print dispatch events, and error traces.
 
 > **Automatic Migration**: When upgrading from an older version of JetPrint that stored files in system app data directories, JetPrint automatically detects and moves your database, existing job files, and logs into `~/Documents/JetPrint KIOSK` on first startup without data loss.
@@ -162,7 +162,7 @@ When a new build or reinstallation detects an existing database in your storage 
 
 ---
 
-## 3. First-Run Setup Wizard (3 Steps)
+## 3. First-Run Setup Wizard (5 Steps)
 
 Appears automatically on first launch or after **Start Fresh**:
 
@@ -172,12 +172,22 @@ Appears automatically on first launch or after **Start Fresh**:
 2. **Step 2 — Save Your 12-Word Recovery Phrase**:
    - Write all 12 words down in exact order and store them safely (or click **Copy 12-Word Phrase** to save to a password manager).
    - **This phrase is the only way to reset your password if you forget it.**
-   - Check **"I have saved my recovery phrase"** and click **Continue to Printer & Relay Setup**.
-3. **Step 3 — Configure Printer, Pricing & Cloud Relay**:
+   - Check **"I have saved my recovery phrase"** and click **Continue**.
+3. **Step 3 — Storage**. Choose where to store the kiosk database and print files.
+4. **Step 4 — Configure Printer, Pricing & Cloud Relay**
    - **Default Printer**: Select your printer from the dropdown (or leave on **System Default**).
    - **Per-Page Pricing (₹)**: Set **B&W** (default `2.00`) and **Color** (default `10.00`) prices.
    - **Cloud Relay URL**: Enter your relay server address (defaults to `http://localhost:3000`; use a public `https://` URL in production or your LAN IP like `http://192.168.1.50:3000` for Wi-Fi testing).
-   - Click **Save & Launch Kiosk** — or **Skip for Now** to configure later in **Owner Settings**.
+   - Click **Save & Continue**.
+5. **Step 5 — Set Up Payments**. Enter your Razorpay key ID and secret, click **Test Keys**, then **Save & Launch Kiosk**. Use **Skip for Now** to configure this later in **Owner Settings → Razorpay Configuration**. Checkout stays unavailable until the kiosk has keys and is online. A test relay can explicitly enable simulated payments with `DEV_MODE=true`.
+
+### Paid sessions and refunds
+
+The print session starts when the kiosk confirms capture. The default duration is 60 minutes. Change it in **Razorpay Configuration** for future payments. Both fields are masked by default. Use the eye button to check the key ID or a newly entered secret. The saved secret stays encrypted on this computer. Leave the secret field blank to keep it. Re-enter your keys if you move the database to a different computer.
+
+When a paid job expires before printing starts, JetPrint deletes its files and requests a full refund. **Cancel** on a pending or failed paid job does the same. If a printer jams, check what printed before choosing whether to retry or cancel. Keep the kiosk running and connected so it can finish pending refunds. The queue resumes after a restart. Check the Completed tab for **Refund pending** or **Refunded**. Customers can return to the upload page in the same browser to see the refund amount and ID.
+
+Keep your original payment account available until all payments and refunds are settled. Starting fresh erases the local retry queue.
 
 ---
 
@@ -212,6 +222,7 @@ Once unlocked, JetPrint transitions into a **Full-Page Dedicated Settings Worksp
 - **Sidebar Navigation**:
   - **Printers & Pools**: Manage connected hardware, capability tags, pools, and test prints.
   - **Pricing & Paper**: Configure per-page rates and active paper sizes.
+  - **Razorpay Configuration** lets you test and save your keys and set the print session duration.
   - **Operating Mode**: Toggle between Self-Service, Owner Queue, and Rush Hour Auto-Print.
   - **Cloud Relay**: Server endpoint, instant reconnect, machine token, and storage paths.
   - **System & Updates**: Display controls, system logs, and version updates.
@@ -311,7 +322,7 @@ The Owner Mode Queue is built for busy store environments handling hundreds of j
 
 1. **Workflow Category Filter Tabs**:
    - **`Action Needed`**: Shows incoming paid jobs requiring physical release or staff action.
-   - **`Completed`**: Shows all finished jobs (both successfully printed and cancelled).
+   - **`Completed`**: Shows all finished jobs (printed, cancelled and refunded jobs, including pending refunds).
    - **`Printed`**: Filters exclusively to jobs that have completed physical printing.
    - **`All Jobs`**: Complete chronological archive of all incoming jobs.
 2. **Real-Time OTP & Filename Search**:
@@ -321,7 +332,7 @@ The Owner Mode Queue is built for busy store environments handling hundreds of j
 4. **Dynamic Fluid Layout**:
    - Automatically scales from 1080p touch monitors to ultrawide counter screens and 4K displays without horizontal clipping.
 5. **Document Purging & Security Policy**:
-   - To protect customer privacy and comply with data security standards, customer files are purged once printed (and automatically wiped after 48 hours). The **Re-Print** button is disabled for completed jobs to prevent accidental reprints.
+   - To protect customer privacy and comply with data security standards, customer files are purged once printed. The **Re-Print** button is disabled for completed jobs to prevent accidental reprints.
 
 ### ⚡ Rush Hour Auto-Print Mode (Zero-OTP Printing)
 

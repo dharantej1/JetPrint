@@ -71,6 +71,9 @@ fn to_kiosk_state(cfg: AppConfig, state: &AppState) -> KioskState {
         0
     };
     KioskState {
+        razorpay_key_id: cfg.razorpay_key_id,
+        has_razorpay_secret: cfg.has_razorpay_secret,
+        session_timeout_minutes: cfg.session_timeout_minutes,
         machine_id: cfg.machine_id,
         relay_url: cfg.relay_url,
         qr_relay_url,
@@ -178,6 +181,8 @@ pub fn update_settings(
         || updated.color_price_paise != prev.color_price_paise
         || updated.supported_paper_sizes != prev.supported_paper_sizes
         || updated.supports_color != prev.supports_color
+        || updated.razorpay_key_id != prev.razorpay_key_id
+        || settings.razorpay_key_secret.is_some()
     {
         state.relay.trigger_reconnect();
     }
@@ -582,18 +587,10 @@ pub fn cancel_job(state: State<'_, AppState>, job_id: String) -> Result<PrintJob
         .get_job_by_id(job_id.trim())?
         .ok_or_else(|| "Print job not found".to_string())?;
 
-    if job.status == JobStatus::Printed {
-        return Err("Cannot cancel an already printed job".to_string());
-    }
-    if job.status == JobStatus::Cancelled {
-        return Err("This print job is already cancelled".to_string());
-    }
-
+    let status = db.cancel_or_refund(&job.id, false)?;
     delete_job_files(&job, &state.storage.jobs_dir());
-    db.update_job_status(&job.id, JobStatus::Cancelled)?;
-    state
-        .relay
-        .send_job_status(&job.id, "cancelled", Some("Cancelled by owner"));
+    state.relay.send_job_status(&job.id, status.as_str(), None);
+    state.relay.payment_wakeup.notify_one();
     state.logger.log(
         "INFO",
         &format!("Cancelled job {} (OTP {}) and deleted its files", job.id, job.otp),
@@ -619,6 +616,7 @@ pub fn connect_relay(
             kiosk_mode: None,
             rush_mode: None,
             supports_color: None,
+            ..Default::default()
         })?
     } else {
         db.get_config()?

@@ -127,7 +127,8 @@ export const OwnerModeQueue: React.FC<OwnerModeQueueProps> = ({
     (j) => j.status === "pending" || j.status === "printing" || j.status === "failed"
   );
   const completedJobs = jobs.filter(
-    (j) => j.status === "printed" || j.status === "cancelled" || j.status === "expired"
+    (j) => j.status === "printed" || j.status === "cancelled" || j.status === "expired" ||
+      j.status === "pending_refund" || j.status === "refunded"
   );
 
   // Tab Filtering
@@ -410,8 +411,9 @@ export const OwnerModeQueue: React.FC<OwnerModeQueueProps> = ({
             const canCancel =
               (job.status === "pending" || job.status === "failed") &&
               !isThisPrinting;
-            const showPrintButton = !isPrinted && !isExpired && !isCancelled;
-            const isDisabledForPrint = isExpired || isCancelled || isThisPrinting;
+            const isRefund = job.status === "refunded" || job.status === "pending_refund";
+            const showPrintButton = !isPrinted && !isExpired && !isCancelled && !isRefund;
+            const isDisabledForPrint = isExpired || isCancelled || isRefund || isThisPrinting;
             const timeLabel = formatJobTime(job.createdAt, isAll);
 
             return (
@@ -455,6 +457,10 @@ export const OwnerModeQueue: React.FC<OwnerModeQueueProps> = ({
                           <AlertCircle size={13} />
                           <span>Failed</span>
                         </span>
+                      ) : isRefund ? (
+                        <span className="job-status-pill status-cancelled">
+                          {job.status === "refunded" ? "Refunded" : "Refund pending"}
+                        </span>
                       ) : isCancelled ? (
                         <span className="job-status-pill status-cancelled">
                           <XCircle size={13} />
@@ -481,7 +487,7 @@ export const OwnerModeQueue: React.FC<OwnerModeQueueProps> = ({
                           className="btn-danger-outline btn-compact"
                           disabled={cancellingJobId === job.id}
                           onClick={() => onCancelJob(job.id)}
-                          title="Cancel this job"
+                          title="Cancel this job and refund any captured payment"
                         >
                           <XCircle size={13} />
                           <span>

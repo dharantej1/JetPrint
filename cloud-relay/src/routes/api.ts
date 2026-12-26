@@ -16,11 +16,7 @@ import {
 } from '../pdf.js';
 
 export { normalizeFileSettings, normalizePaperSize };
-import {
-  createPaymentOrder,
-  verifyRazorpayPaymentSignature,
-  verifyRazorpayWebhookSignature,
-} from '../razorpay.js';
+import { receiptId } from '../receipts.js';
 import type { RelayStore } from '../store.js';
 import type {
   FilePrintSettings,
@@ -28,10 +24,6 @@ import type {
   PrintJobRecord,
 } from '../types.js';
 import type { KioskWsHub } from '../ws.js';
-
-export interface RawBodyRequest extends Request {
-  rawBody?: Buffer;
-}
 
 function getBaseUrl(req: Request, config: RelayConfig): string {
   if (config.publicUrl) return config.publicUrl;
@@ -143,6 +135,7 @@ export function createApiRouter(
     res.json({
       machine_id: kiosk.machineId,
       online: kiosk.online,
+      payments_ready: wsHub.paymentsReady(kiosk.machineId),
       pricing: kiosk.pricing,
       dev_mode: config.devMode,
       supportedPaperSizes,
@@ -206,6 +199,7 @@ export function createApiRouter(
     ['/jobs', '/upload'],
     upload.array('files', 10),
     async (req: Request, res: Response) => {
+      let temporaryDir: string | undefined;
       try {
         const machineId = String(req.body?.machine_id || '').trim();
         if (!machineId) {
@@ -216,6 +210,13 @@ export function createApiRouter(
         const kiosk = store.getKiosk(machineId);
         if (!kiosk) {
           res.status(404).json({ error: 'Target kiosk machine_id not found' });
+          return;
+        }
+
+        if (!config.devMode && !wsHub.paymentsReady(machineId)) {
+          res.status(503).json({ error: kiosk.online
+            ? 'Payments are not configured on this kiosk.'
+            : 'This kiosk is offline. Please try again when it reconnects.' });
           return;
         }
 
@@ -267,8 +268,9 @@ export function createApiRouter(
           perFileSettingsRaw = req.body.per_file_settings as Array<Partial<FilePrintSettings>>;
         }
 
-        const jobId = `job_${crypto.randomBytes(6).toString('hex')}`;
+        const jobId = receiptId(kiosk);
         const jobDir = path.join(config.uploadDir, jobId);
+        temporaryDir = jobDir;
         await fs.mkdir(jobDir, { recursive: true });
 
         const fileRecords: JobFileRecord[] = [];
@@ -341,28 +343,32 @@ export function createApiRouter(
           });
         }
 
-        const order = await createPaymentOrder(config, {
-          amountPaise,
-          receipt: jobId,
-          notes: {
-            job_id: jobId,
-            machine_id: machineId,
-          },
-        });
+        const createdAt = Date.now();
+        const order = config.devMode
+          ? { order_id: `order_dev_${jobId}`, key_id: null }
+          : await wsHub.paymentRequest(machineId, {
+              type: 'create_order', job_id: jobId, amount_paise: amountPaise, receipt: jobId,
+              notes: { job_id: jobId, machine_id: machineId },
+              checkout_expires_at: createdAt + config.fileTtlMs,
+            });
+        if (('error' in order && order.error) || !order.order_id || (!config.devMode && !order.key_id)) {
+          throw new Error('The kiosk could not create a payment order.');
+        }
 
         const job: PrintJobRecord = {
           jobId,
           machineId,
-          orderId: order.orderId,
+          orderId: order.order_id,
           status: 'pending_payment',
           printSettings: { copies, color },
           totalPages,
           amountPaise,
           pricingSnapshot: { ...kiosk.pricing },
           files: fileRecords,
-          createdAt: Date.now(),
+          createdAt,
         };
         store.createJob(job);
+        temporaryDir = undefined;
 
         res.status(201).json({
           job_id: job.jobId,
@@ -389,10 +395,13 @@ export function createApiRouter(
             amount_paise: f.amountPaise,
             settings: f.settings,
           })),
-          dev_mode: order.devMode,
-          razorpay_key_id: order.keyId ?? null,
+          dev_mode: config.devMode,
+          razorpay_key_id: order.key_id,
         });
       } catch (err) {
+        if (temporaryDir) {
+          await fs.rm(temporaryDir, { recursive: true, force: true }).catch(console.error);
+        }
         const message = err instanceof Error ? err.message : 'Failed to create print job';
         res.status(500).json({ error: message });
       }
@@ -438,6 +447,7 @@ export function createApiRouter(
       res.status(404).json({ error: 'Job not found' });
       return;
     }
+    res.setHeader('Cache-Control', 'no-store');
     const hasOtp =
       job.status === 'paid' ||
       job.status === 'dispatched' ||
@@ -450,6 +460,7 @@ export function createApiRouter(
       machine_id: job.machineId,
       status: job.status,
       error: job.statusError,
+      refund_id: job.refundId,
       amount_paise: job.amountPaise,
       otp: hasOtp ? job.otp : undefined,
       files: job.files.map((f) => ({
@@ -501,7 +512,7 @@ export function createApiRouter(
     res.sendFile(file.storagePath);
   });
 
-  router.post('/jobs/:jobId/verify', (req: Request, res: Response) => {
+  router.post('/jobs/:jobId/verify', async (req: Request, res: Response) => {
     const jobId = String(req.params.jobId || '');
     const job = store.getJob(jobId);
     if (!job) {
@@ -537,103 +548,43 @@ export function createApiRouter(
       return;
     }
 
-    if (
-      !verifyRazorpayPaymentSignature({
-        orderId: razorpayOrderId,
-        paymentId: razorpayPaymentId,
-        signature: razorpaySignature,
-        keySecret: config.razorpayKeySecret,
-      })
-    ) {
-      res.status(401).json({ error: 'Invalid Razorpay payment signature' });
+    if (job.status !== 'pending_payment') {
+      res.status(410).json({ error: 'This print session has ended.' });
       return;
     }
-
-    const completed = completeAndDispatchPaidJob(
-      req,
-      config,
-      store,
-      wsHub,
-      jobId,
-      razorpayPaymentId
-    );
-    if (!completed) {
-      res.status(404).json({ error: 'Job not found' });
+    if (config.devMode || !razorpayPaymentId || !razorpaySignature) {
+      res.status(400).json({ error: 'Missing or unexpected payment details' });
       return;
     }
-
-    res.status(200).json({
-      ok: true,
-      job_id: completed.job.jobId,
-      status: completed.job.status,
-      otp: completed.job.otp,
-      dispatched: completed.dispatched,
-    });
-  });
-
-  router.post('/webhooks/razorpay', (req: RawBodyRequest, res: Response) => {
-    const signature = req.get('x-razorpay-signature');
-    const rawBody = req.rawBody ?? Buffer.from(JSON.stringify(req.body ?? {}));
-
-    if (
-      !verifyRazorpayWebhookSignature(
-        rawBody,
-        signature,
-        config.razorpayWebhookSecret
-      )
-    ) {
-      res.status(401).json({ error: 'Invalid Razorpay webhook signature' });
-      return;
+    try {
+      const result = await wsHub.paymentRequest(job.machineId, {
+        type: 'verify_payment', job_id: jobId, razorpay_order_id: razorpayOrderId,
+        razorpay_payment_id: razorpayPaymentId, razorpay_signature: razorpaySignature,
+      });
+      if (result.error === 'invalid_signature') {
+        res.status(401).json({ error: 'Invalid Razorpay payment signature' });
+        return;
+      }
+      if (result.error || !result.expires_at || !Number.isSafeInteger(result.expires_at)) {
+        res.status(503).json({ error: 'Waiting for payment capture' });
+        return;
+      }
+      const paid = store.markJobPaidAndGenerateOtp(jobId, razorpayPaymentId, undefined, result.expires_at);
+      if (!paid) {
+        res.status(410).json({ error: 'Print session expired' });
+        return;
+      }
+      if (paid.newlyPaid) wsHub.dispatchJob(job);
+      res.json({ ok: true, job_id: jobId, otp: job.otp, status: job.status,
+        dispatched: paid.job.status === 'dispatched' });
+    } catch {
+      res.status(503).json({ error: 'Kiosk unavailable. Waiting for payment confirmation.' });
     }
-
-    const event = req.body as {
-      event?: string;
-      payload?: {
-        payment?: { entity?: { id?: string; order_id?: string } };
-        order?: { entity?: { id?: string } };
-      };
-    };
-
-    const eventType = event?.event;
-    if (eventType !== 'payment.captured' && eventType !== 'order.paid') {
-      res.status(200).json({ ok: true, ignored: true, event: eventType });
-      return;
-    }
-
-    const orderId =
-      event.payload?.payment?.entity?.order_id ??
-      event.payload?.order?.entity?.id;
-    const paymentId = event.payload?.payment?.entity?.id;
-
-    if (!orderId) {
-      res.status(400).json({ error: 'Missing order_id in webhook payload' });
-      return;
-    }
-
-    const completed = completeAndDispatchPaidJob(
-      req,
-      config,
-      store,
-      wsHub,
-      orderId,
-      paymentId
-    );
-    if (!completed) {
-      res.status(404).json({ error: 'No print job found for order_id' });
-      return;
-    }
-
-    res.status(200).json({
-      ok: true,
-      job_id: completed.job.jobId,
-      status: completed.job.status,
-      dispatched: completed.dispatched,
-    });
   });
 
   router.post('/dev/jobs/:jobId/pay', (req: Request, res: Response) => {
     if (!config.devMode) {
-      res.status(403).json({ error: 'Dev payment simulation is disabled when Razorpay keys are configured' });
+      res.status(403).json({ error: 'Dev payment simulation is disabled' });
       return;
     }
 

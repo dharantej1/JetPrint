@@ -1,10 +1,10 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { PDFDocument } from 'pdf-lib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
+import { receiptId } from '../src/receipts.js';
 import { createRelayServer, type RelayServerInstance } from '../src/app.js';
 import {
   buildPrintReadyPdf,
@@ -13,7 +13,6 @@ import {
   getJpegExifOrientation,
   normalizeFileSettings,
 } from '../src/pdf.js';
-import { verifyRazorpayPaymentSignature } from '../src/razorpay.js';
 
 function connectWs(url: string): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
@@ -78,14 +77,12 @@ describe('JetPrint Cloud Relay', () => {
   let baseUrl: string;
   let wsUrl: string;
   let uploadDir: string;
-  const webhookSecret = 'test_webhook_secret_123';
 
   beforeEach(async () => {
     uploadDir = await fs.mkdtemp(path.join(os.tmpdir(), 'jetprint-relay-test-'));
     server = createRelayServer({
       port: 0,
       uploadDir,
-      razorpayWebhookSecret: webhookSecret,
       devMode: true,
     });
     const port = await server.start();
@@ -160,7 +157,7 @@ describe('JetPrint Cloud Relay', () => {
     expect(html).toContain('fileInput');
   });
 
-  it('uploads PDF, detects page count, calculates cost, verifies webhook, pushes OTP over WS, and serves authenticated file download', async () => {
+  it('uploads PDF, detects page count, calculates cost, simulates payment, pushes OTP over WS, and serves authenticated file download', async () => {
     // 1. Connect kiosk via WS
     const ws = await connectWs(wsUrl);
     ws.send(
@@ -205,35 +202,6 @@ describe('JetPrint Cloud Relay', () => {
     expect(job.amount_paise).toBe(1200);
     expect(job.files[0].page_count).toBe(3);
 
-    // 3. Reject invalid webhook signature
-    const webhookPayload = JSON.stringify({
-      event: 'payment.captured',
-      payload: {
-        payment: {
-          entity: {
-            id: 'pay_test_999',
-            order_id: job.order_id,
-          },
-        },
-      },
-    });
-
-    const badWebhookRes = await fetch(`${baseUrl}/api/webhooks/razorpay`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-razorpay-signature': 'invalid_sig',
-      },
-      body: webhookPayload,
-    });
-    expect(badWebhookRes.status).toBe(401);
-
-    // 4. Send valid webhook signature & expect WS job_dispatch with 6-digit OTP
-    const validSig = crypto
-      .createHmac('sha256', webhookSecret)
-      .update(webhookPayload)
-      .digest('hex');
-
     const dispatchPromise = nextMessage<{
       type: string;
       job_id: string;
@@ -243,15 +211,8 @@ describe('JetPrint Cloud Relay', () => {
       files: Array<{ file_id: string; filename: string; download_url: string }>;
     }>(ws);
 
-    const goodWebhookRes = await fetch(`${baseUrl}/api/webhooks/razorpay`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-razorpay-signature': validSig,
-      },
-      body: webhookPayload,
-    });
-    expect(goodWebhookRes.status).toBe(200);
+    const payment = await fetch(`${baseUrl}/api/dev/jobs/${job.job_id}/pay`, { method: 'POST' });
+    expect(payment.status).toBe(200);
 
     const dispatch = await dispatchPromise;
     expect(dispatch.type).toBe('job_dispatch');
@@ -288,7 +249,7 @@ describe('JetPrint Cloud Relay', () => {
     ws.close();
   });
 
-  it('supports dev-mode payment simulation fallback when Razorpay keys are absent', async () => {
+  it('supports explicit dev-mode payment simulation', async () => {
     const ws = await connectWs(wsUrl);
     ws.send(JSON.stringify({ type: 'register', machine_id: 'dev-kiosk' }));
     await nextMessage(ws);
@@ -444,60 +405,106 @@ describe('JetPrint Cloud Relay', () => {
     ws.close();
   });
 
-  it('verifies Razorpay payment signatures with timing-safe comparison', () => {
-    const orderId = 'order_test_123';
-    const paymentId = 'pay_test_456';
-    const keySecret = 'rzp_test_secret_abc';
-    const validSig = crypto
-      .createHmac('sha256', keySecret)
-      .update(`${orderId}|${paymentId}`)
-      .digest('hex');
+  it('rejects unconfigured and offline checkouts, removes files when the RPC fails', async () => {
+    server.config.devMode = false;
+    const ws = await connectWs(wsUrl);
+    ws.send(JSON.stringify({ type: 'register', machine_id: 'no-keys' }));
+    const reg = await nextMessage(ws);
+    const form = new FormData();
+    form.append('machine_id', 'no-keys');
+    form.append('files', new Blob([new Uint8Array(await makeTestPdf(1))], {type:'application/pdf'}), 'a.pdf');
+    const upload = () => fetch(`${baseUrl}/api/jobs`, { method: 'POST', body: form });
+    expect((await upload()).status).toBe(503);
+    ws.close();
+    await new Promise(resolve => ws.once('close', resolve));
+    expect((await upload()).status).toBe(503);
+    expect(await fs.readdir(uploadDir)).toEqual([]);
+    const ready = await connectWs(wsUrl);
+    ready.send(JSON.stringify({type:'auth', machine_id:'no-keys',auth_token:reg.auth_token,payments_ready:true}));
+    await nextMessage(ready);
+    const order = nextMessage(ready);
+    const response = upload();
+    const message = await order;
+    expect(message.type).toBe('create_order');
+    ready.send(JSON.stringify({ ...message, type:'payment_result', error:'payment_unavailable' }));
+    expect((await response).ok).toBe(false);
+    expect(await fs.readdir(uploadDir)).toEqual([]);
+    ready.close();
+  });
 
-    expect(
-      verifyRazorpayPaymentSignature({
-        orderId,
-        paymentId,
-        signature: validSig,
-        keySecret,
-      })
-    ).toBe(true);
+  it('recovers a missed callback, expires the OTP, deletes files and retains a confirmed refund', async () => {
+    server.config.devMode = false;
+    const ws = await connectWs(wsUrl);
+    const mq = createMessageQueue(ws);
+    ws.send(JSON.stringify({type:'register', machine_id:'poll', payments_ready:true}));
+    await mq.next();
+    const form = new FormData();
+    form.append('machine_id','poll');
+    form.append('files',new Blob([new Uint8Array(await makeTestPdf(1))],{type:'application/pdf'}),'a.pdf');
+    const upload = fetch(`${baseUrl}/api/jobs`,{method:'POST',body:form});
+    const rpc = await mq.next();
+    ws.send(JSON.stringify({type:'payment_result',request_id:rpc.request_id,job_id:rpc.job_id,
+      order_id:'order_123',key_id:'rzp_test_abc'}));
+    const job = await (await upload).json() as { job_id:string; razorpay_key_id:string };
+    expect(job.razorpay_key_id).toBe('rzp_test_abc');
+    const status = async () => (await fetch(`${baseUrl}/api/jobs/${job.job_id}/status`)).json();
+    const expires = Date.now()+90*60_000;
+    ws.send(JSON.stringify({type:'payment_captured',job_id:job.job_id,order_id:'order_123',
+      payment_id:'pay_1',expires_at:expires}));
+    expect((await mq.next()).type).toBe('job_dispatch');
+    expect(await server.store.cleanupExpiredJobs(expires-1)).toBe(0);
+    expect(await server.store.cleanupExpiredJobs(expires)).toBe(1);
+    expect(await status()).toMatchObject({status:'expired',files:[]});
+    expect(await fs.readdir(uploadDir)).toEqual([]);
+    for (const state of ['pending_refund','refunded']) {
+      ws.send(JSON.stringify({type:'job_status_update',job_id:job.job_id,status:state,
+        refund_id:state==='refunded'?'rfnd_1':undefined, amount_paise:200}));
+    }
+    expect((await mq.next()).type).toBe('refund_ack');
+    const result = await status();
+    expect(result).toMatchObject({status:'refunded',amount_paise:200,refund_id:'rfnd_1',files:[]});
+    expect(result).not.toHaveProperty('otp');
+    ws.close();
+    await server.close();
+    server = createRelayServer({ port: 0, uploadDir, devMode: false });
+    baseUrl = `http://127.0.0.1:${await server.start()}`;
+    await server.store.cleanupExpiredJobs(Date.now()+24*3600_000);
+    expect(await status()).toMatchObject({status:'refunded'});
+    await server.store.cleanupExpiredJobs(Date.now()+48*3600_000);
+    expect(server.store.getJob(job.job_id)).toBeUndefined();
+    expect(await fs.readdir(path.join(uploadDir, '.refunds'))).toEqual([]);
+  });
 
-    expect(
-      verifyRazorpayPaymentSignature({
-        orderId,
-        paymentId,
-        signature: '0'.repeat(validSig.length),
-        keySecret,
-      })
-    ).toBe(false);
-
-    expect(
-      verifyRazorpayPaymentSignature({
-        orderId,
-        paymentId,
-        signature: 'short_invalid_sig',
-        keySecret,
-      })
-    ).toBe(false);
-
-    expect(
-      verifyRazorpayPaymentSignature({
-        orderId,
-        paymentId,
-        signature: validSig,
-        keySecret: undefined,
-      })
-    ).toBe(false);
+  it('authenticates late refund confirmations after forgetting an upload', async () => {
+    server.config.devMode = false;
+    const ws = await connectWs(wsUrl);
+    const mq = createMessageQueue(ws);
+    ws.send(JSON.stringify({ type: 'register', machine_id: 'late' }));
+    await mq.next();
+    const id = receiptId(server.store.getKiosk('late')!);
+    const other = await connectWs(wsUrl);
+    other.send(JSON.stringify({ type: 'register', machine_id: 'other' }));
+    await nextMessage(other);
+    const confirmation = JSON.stringify({
+      type: 'job_status_update', job_id: id, status: 'refunded', amount_paise: 400, refund_id: 'rfnd_late',
+    });
+    other.send(confirmation);
+    expect((await nextMessage(other)).code).toBe('JOB_NOT_FOUND');
+    expect(server.store.getJob(id)).toBeUndefined();
+    ws.send(confirmation);
+    expect((await mq.next()).type).toBe('refund_ack');
+    const response = await fetch(`${baseUrl}/api/jobs/${id}/status`);
+    expect(await response.json()).toMatchObject({ status: 'refunded', amount_paise: 400, refund_id: 'rfnd_late' });
+    other.close();
+    ws.close();
   });
 
   it('handles POST /api/jobs/:jobId/verify (404, 400 order mismatch, 401 bad signature, 200 valid + idempotent)', async () => {
-    const keySecret = 'rzp_verify_secret_789';
     const customUploadDir = await fs.mkdtemp(path.join(os.tmpdir(), 'jetprint-verify-test-'));
     const verifyServer = createRelayServer({
       port: 0,
       uploadDir: customUploadDir,
-      razorpayKeySecret: keySecret,
-      devMode: true,
+      devMode: false,
     });
     const port = await verifyServer.start();
     const vBaseUrl = `http://127.0.0.1:${port}`;
@@ -505,8 +512,18 @@ describe('JetPrint Cloud Relay', () => {
 
     try {
       const ws = await connectWs(vWsUrl);
-      ws.send(JSON.stringify({ type: 'register', machine_id: 'verify-kiosk' }));
+      ws.send(JSON.stringify({ type: 'register', machine_id: 'verify-kiosk', payments_ready: true }));
       await nextMessage(ws);
+      const mq = createMessageQueue(ws);
+      ws.on('message', raw => {
+        const msg = JSON.parse(raw.toString());
+        const respond = (payload: object) => ws.send(JSON.stringify({
+          type: 'payment_result', request_id: msg.request_id, job_id: msg.job_id, ...payload,
+        }));
+        if (msg.type === 'create_order') respond({ order_id:'order_test', key_id:'rzp_test_key' });
+        if (msg.type === 'verify_payment') respond(msg.razorpay_signature === 'valid_signature'
+          ? { expires_at: Date.now() + 3600000 } : { error:'invalid_signature' });
+      });
 
       // 404 for unknown job
       const notFoundRes = await fetch(`${vBaseUrl}/api/jobs/job_missing/verify`, {
@@ -562,12 +579,9 @@ describe('JetPrint Cloud Relay', () => {
 
       // 200 for valid signature -> generates OTP and dispatches to WS
       const paymentId = 'pay_valid_1';
-      const validSig = crypto
-        .createHmac('sha256', keySecret)
-        .update(`${job.order_id}|${paymentId}`)
-        .digest('hex');
-
-      const dispatchPromise = nextMessage<{ type: string; job_id: string; otp: string }>(ws);
+      const validSig = 'valid_signature';
+      expect((await mq.next()).type).toBe('create_order');
+      expect((await mq.next()).type).toBe('verify_payment');
       const okRes = await fetch(`${vBaseUrl}/api/jobs/${job.job_id}/verify`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -591,7 +605,8 @@ describe('JetPrint Cloud Relay', () => {
       expect(okBody.otp).toMatch(/^\d{6}$/);
       expect(okBody.dispatched).toBe(true);
 
-      const dispatch = await dispatchPromise;
+      expect((await mq.next()).type).toBe('verify_payment');
+      const dispatch = await mq.next();
       expect(dispatch.type).toBe('job_dispatch');
       expect(dispatch.otp).toBe(okBody.otp);
 
@@ -615,6 +630,17 @@ describe('JetPrint Cloud Relay', () => {
       expect(repeatBody.ok).toBe(true);
       expect(repeatBody.otp).toBe(okBody.otp);
       expect(repeatBody.status).toBe('dispatched');
+
+      // An owner cancellation revokes the OTP and upload before confirmation.
+      ws.send(JSON.stringify({ type: 'job_status_update', job_id: job.job_id, status: 'pending_refund' }));
+      ws.send(JSON.stringify({ type: 'ping' }));
+      expect((await mq.next()).type).toBe('pong');
+      expect(verifyServer.store.getJobByOtp(okBody.otp)).toBeUndefined();
+      expect(verifyServer.store.getActiveJobs('verify-kiosk')).toEqual([]);
+      const cancelled = await fetch(`${vBaseUrl}/api/jobs/${job.job_id}/status`);
+      expect(await cancelled.json()).toMatchObject({ status: 'pending_refund', files: [] });
+      // Access is revoked synchronously. The filesystem operation completes asynchronously.
+      await expect.poll(() => fs.readdir(customUploadDir), { timeout: 1000 }).toEqual([]);
 
       ws.close();
     } finally {
@@ -749,7 +775,9 @@ describe('JetPrint Cloud Relay', () => {
     expect(uploadInfoData.supportedPaperSizes).toEqual(['A4', 'A3', 'Legal', 'Letter']);
 
     // Check default when kiosk does not specify paper sizes
-    ws.send(
+    ws.close();
+    const second = await connectWs(wsUrl);
+    second.send(
       JSON.stringify({
         type: 'register',
         machine_id: 'default-paper-kiosk',
@@ -759,14 +787,14 @@ describe('JetPrint Cloud Relay', () => {
       type: string;
       machine_id: string;
       supportedPaperSizes?: string[];
-    }>(ws);
+    }>(second);
     expect(reg2.supportedPaperSizes).toEqual(['A4']);
 
     const defaultRes = await fetch(`${baseUrl}/api/machines/default-paper-kiosk`);
     const defaultData = (await defaultRes.json()) as { supportedPaperSizes: string[] };
     expect(defaultData.supportedPaperSizes).toEqual(['A4']);
 
-    ws.close();
+    second.close();
   });
 
   it('normalizes and validates paperSize in normalizeFileSettings', () => {
@@ -1417,7 +1445,8 @@ describe('JetPrint Cloud Relay', () => {
     await new Promise((r) => setTimeout(r, 20));
 
     let currentStatus = await fetch(`${baseUrl}/api/jobs/${job.job_id}/status`);
-    expect(((await currentStatus.json()) as { status: string }).status).toBe('printing');
+    expect(await currentStatus.json()).toMatchObject({ status: 'printing', otp: '199247' });
+    expect(server.store.getJobByOtp('199247')).toBeUndefined();
 
     kioskWs.send(
       JSON.stringify({
@@ -1429,7 +1458,11 @@ describe('JetPrint Cloud Relay', () => {
     await new Promise((r) => setTimeout(r, 20));
 
     currentStatus = await fetch(`${baseUrl}/api/jobs/${job.job_id}/status`);
-    expect(((await currentStatus.json()) as { status: string }).status).toBe('printed');
+    expect(await currentStatus.json()).toMatchObject({ status: 'printed', otp: '199247' });
+    const usedCode = await fetch(`${baseUrl}/api/jobs/by-otp/199247`, {
+      headers: { Authorization: `Bearer ${reg.auth_token}` },
+    });
+    expect(usedCode.status).toBe(404);
 
     // 8. Active jobs list is now empty for this kiosk
     const activeJobsRes = await fetch(
@@ -1442,6 +1475,11 @@ describe('JetPrint Cloud Relay', () => {
       jobs: Array<{ job_id: string }>;
     };
     expect(activeJobsData.jobs).toHaveLength(0);
+
+    await server.store.cleanupExpiredJobs(Date.now() + server.config.fileTtlMs);
+    const receipt = await fetch(`${baseUrl}/api/jobs/${job.job_id}/status`);
+    expect(await receipt.json()).toMatchObject({ status: 'printed', otp: '199247', files: [] });
+    expect(server.store.getJobByOtp('199247')).toBeUndefined();
 
     kioskWs.close();
   });
@@ -1570,7 +1608,9 @@ describe('JetPrint Cloud Relay', () => {
     expect(aliasJobData.amount_paise).toBe(400);
 
     // 6. Test default kiosk supportsColor defaults to true
-    ws.send(
+    ws.close();
+    const second = await connectWs(wsUrl);
+    second.send(
       JSON.stringify({
         type: 'register',
         machine_id: 'default-color-kiosk',
@@ -1581,7 +1621,7 @@ describe('JetPrint Cloud Relay', () => {
       type: string;
       machine_id: string;
       supportsColor?: boolean;
-    }>(ws);
+    }>(second);
     expect(defaultReg.supportsColor).toBe(true);
 
     const defaultInfoRes = await fetch(`${baseUrl}/api/machines/default-color-kiosk`);
@@ -1610,7 +1650,7 @@ describe('JetPrint Cloud Relay', () => {
     // 2 pages * 1000 = 2000 paise
     expect(colorAllowedJob.amount_paise).toBe(2000);
 
-    ws.close();
+    second.close();
   });
 
   it('returns JSON instead of HTML for unknown /api routes and Multer upload errors', async () => {
@@ -1645,6 +1685,17 @@ describe('JetPrint Cloud Relay', () => {
       expect(tooManyBody.error).toMatch(/10 files/i);
     } finally {
       ws.close();
+    }
+  });
+
+  it('uses the JetPrint logo as the favicon on the upload and service pages', async () => {
+    const logo = await fetch(`${baseUrl}/jetprint.png`);
+    expect(logo.status).toBe(200);
+    expect(logo.headers.get('content-type')).toBe('image/png');
+    for (const page of ['/upload', '/about', '/pricing', '/delivery', '/contact', '/terms', '/privacy', '/refunds']) {
+      const html = await (await fetch(`${baseUrl}${page}`)).text();
+      expect(html).toContain('<link rel="icon" type="image/png" href="/jetprint.png"');
+      expect(html).toContain('<link rel="apple-touch-icon" href="/jetprint.png"');
     }
   });
 

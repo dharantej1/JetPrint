@@ -1,3 +1,4 @@
+import { PaymentSettings, usePaymentSettings } from "./PaymentSettings";
 import React, { useEffect, useState } from "react";
 import {
   ArrowLeft,
@@ -7,6 +8,7 @@ import {
   LayoutGrid,
   List,
   DollarSign,
+  CreditCard,
   Sliders,
   Cloud,
   Cpu,
@@ -64,13 +66,16 @@ export interface DedicatedSettingsPageProps {
   onStateUpdated: (next: KioskState) => void;
 }
 
-type SettingsTab =
-  | "printers"
-  | "pricing"
-  | "mode"
-  | "relay"
-  | "system";
+const settingsTabs = [
+  { id: "printers", label: "Printers & Capabilities", icon: Printer },
+  { id: "pricing", label: "Pricing & Paper", icon: DollarSign },
+  { id: "razorpay", label: "Razorpay Configuration", icon: CreditCard },
+  { id: "mode", label: "Operating Mode", icon: Sliders },
+  { id: "relay", label: "Cloud Relay", icon: Cloud },
+  { id: "system", label: "System & Updates", icon: Cpu },
+] as const;
 
+type SettingsTab = (typeof settingsTabs)[number]["id"];
 
 const detectPrinterCapabilities = (name: string, driverName?: string): string[] => {
   const combined = `${name} ${driverName || ""}`.toLowerCase();
@@ -138,6 +143,8 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
   const [defaultPrinterName, setDefaultPrinterName] = useState<string>(
     kioskState.defaultPrinter ?? ""
   );
+
+  const payments = usePaymentSettings(kioskState);
 
   // Pricing state
   const [bwRupees, setBwRupees] = useState<string>(
@@ -463,6 +470,7 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
 
       // 2. Update general settings
       let updated = await updateSettings({
+        ...payments.settings,
         defaultPrinter: defaultPrinterName || undefined,
         supportedPaperSizes,
         bwPricePaise: bwPaise,
@@ -474,6 +482,8 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
         rushHourAutoPrint: kioskMode === "owner" ? rushHourAutoPrint : false,
         supportsColor,
       });
+
+      payments.setSecret("");
 
       // 3. Storage folder update if changed
       const trimmedStorage = storageFolder.trim();
@@ -763,147 +773,43 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
         {/* Left Navigation Sidebar */}
         <nav
           style={{
-            width: 240,
+            width: 256,
+            overflowY: "auto",
             background: "rgba(15, 23, 42, 0.7)",
             borderRight: "1px solid var(--border-subtle)",
             display: "flex",
             flexDirection: "column",
             justifyContent: "space-between",
+            gap: 16,
             padding: "16px 12px",
             flexShrink: 0,
           }}
         >
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <button
-              type="button"
-              onClick={() => setActiveTab("printers")}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 12,
-                padding: "10px 14px",
-                borderRadius: "var(--radius-sm)",
-                fontSize: 14,
-                fontWeight: 600,
-                textAlign: "left",
-                color:
-                  activeTab === "printers"
-                    ? "#ffffff"
-                    : "var(--text-secondary)",
-                background:
-                  activeTab === "printers"
-                    ? "var(--accent-primary)"
-                    : "transparent",
-                transition: "all 0.15s ease",
-              }}
-            >
-              <Printer size={18} />
-              <span>Printers &amp; Capabilities</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveTab("pricing")}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 12,
-                padding: "10px 14px",
-                borderRadius: "var(--radius-sm)",
-                fontSize: 14,
-                fontWeight: 600,
-                textAlign: "left",
-                color:
-                  activeTab === "pricing"
-                    ? "#ffffff"
-                    : "var(--text-secondary)",
-                background:
-                  activeTab === "pricing"
-                    ? "var(--accent-primary)"
-                    : "transparent",
-                transition: "all 0.15s ease",
-              }}
-            >
-              <DollarSign size={18} />
-              <span>Pricing, Paper &amp; Color</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveTab("mode")}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 12,
-                padding: "10px 14px",
-                borderRadius: "var(--radius-sm)",
-                fontSize: 14,
-                fontWeight: 600,
-                textAlign: "left",
-                color:
-                  activeTab === "mode" ? "#ffffff" : "var(--text-secondary)",
-                background:
-                  activeTab === "mode"
-                    ? "var(--accent-primary)"
-                    : "transparent",
-                transition: "all 0.15s ease",
-              }}
-            >
-              <Sliders size={18} />
-              <span>Operating Mode</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveTab("relay")}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 12,
-                padding: "10px 14px",
-                borderRadius: "var(--radius-sm)",
-                fontSize: 14,
-                fontWeight: 600,
-                textAlign: "left",
-                color:
-                  activeTab === "relay" ? "#ffffff" : "var(--text-secondary)",
-                background:
-                  activeTab === "relay"
-                    ? "var(--accent-primary)"
-                    : "transparent",
-                transition: "all 0.15s ease",
-              }}
-            >
-              <Cloud size={18} />
-              <span>Cloud Relay</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveTab("system")}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 12,
-                padding: "10px 14px",
-                borderRadius: "var(--radius-sm)",
-                fontSize: 14,
-                fontWeight: 600,
-                textAlign: "left",
-                color:
-                  activeTab === "system"
-                    ? "#ffffff"
-                    : "var(--text-secondary)",
-                background:
-                  activeTab === "system"
-                    ? "var(--accent-primary)"
-                    : "transparent",
-                transition: "all 0.15s ease",
-              }}
-            >
-              <Cpu size={18} />
-              <span>System &amp; Updates</span>
-            </button>
+            {settingsTabs.map(({ id, label, icon: Icon }) => (
+              <button
+                key={id}
+                type="button"
+                aria-current={activeTab === id ? "page" : undefined}
+                onClick={() => setActiveTab(id)}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 12,
+                  padding: "10px 14px",
+                  borderRadius: "var(--radius-sm)",
+                  fontSize: 14,
+                  fontWeight: 600,
+                  textAlign: "left",
+                  color: activeTab === id ? "#ffffff" : "var(--text-secondary)",
+                  background: activeTab === id ? "var(--accent-primary)" : "transparent",
+                  transition: "all 0.15s ease",
+                }}
+              >
+                <Icon size={18} />
+                <span>{label}</span>
+              </button>
+            ))}
           </div>
 
           {/* Sidebar Status Info */}
@@ -1858,7 +1764,7 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
                   }}
                 >
                   <DollarSign size={22} color="#818cf8" />
-                  <span>Pricing, Paper &amp; Color</span>
+                  <span>Pricing &amp; Paper</span>
                 </h2>
                 <p
                   style={{
@@ -2178,7 +2084,18 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
             </div>
           )}
 
-          {/* TAB 3: OPERATING MODE */}
+          {/* TAB 3: RAZORPAY CONFIGURATION */}
+          {activeTab === "razorpay" && (
+            <section style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+              <h2 style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 20, margin: 0 }}>
+                <CreditCard size={22} color="#818cf8" />
+                Razorpay Configuration
+              </h2>
+              <PaymentSettings form={payments} saving={saving} layout="columns" />
+            </section>
+          )}
+
+          {/* TAB 4: OPERATING MODE */}
           {activeTab === "mode" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
               <div>
@@ -2432,7 +2349,7 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
             </div>
           )}
 
-          {/* TAB 4: CLOUD RELAY */}
+          {/* TAB 5: CLOUD RELAY */}
           {activeTab === "relay" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
               <div>
@@ -2683,7 +2600,7 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
             </div>
           )}
 
-          {/* TAB 5: SYSTEM & UPDATES */}
+          {/* TAB 6: SYSTEM & UPDATES */}
           {activeTab === "system" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
               <div>
