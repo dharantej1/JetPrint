@@ -175,27 +175,60 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
   const [printerSearchQuery, setPrinterSearchQuery] = useState<string>("");
   const [printerDensity, setPrinterDensity] = useState<"comfortable" | "compact">("comfortable");
 
+  const isBwCap = (cap: string) => {
+    const normalized = cap.trim().toLowerCase();
+    return normalized === "b&w" || normalized === "bw";
+  };
+
+  const isColorCap = (cap: string) => {
+    const normalized = cap.trim().toLowerCase();
+    return normalized === "color" || normalized === "colour";
+  };
+
   const handleTogglePrintMode = (systemName: string, mode: "B&W" | "Color") => {
+    const target = configuredPrinters.find(
+      (p) => p.systemName === systemName || p.name === systemName
+    );
+    if (!target) return;
+
+    const targetHasBw = target.capabilities.some(isBwCap);
+    const targetHasColor = target.capabilities.some(isColorCap);
+    const targetHasMode = mode === "B&W" ? targetHasBw : targetHasColor;
+    const targetHasOther = mode === "B&W" ? targetHasColor : targetHasBw;
+
+    if (targetHasMode && !targetHasOther) {
+      setSaveErrorMessage(
+        "At least one print mode (B&W or Color) must remain enabled for each printer."
+      );
+      return;
+    }
+
+    setSaveErrorMessage("");
     setConfiguredPrinters((prev) =>
       prev.map((p) => {
         if (p.systemName === systemName || p.name === systemName) {
-          const hasMode = p.capabilities.some(
-            (c) => c.toLowerCase() === mode.toLowerCase()
-          );
+          const hasBw = p.capabilities.some(isBwCap);
+          const hasColor = p.capabilities.some(isColorCap);
+          const hasMode = mode === "B&W" ? hasBw : hasColor;
+          const hasOther = mode === "B&W" ? hasColor : hasBw;
           let nextCaps: string[];
           if (hasMode) {
-            const otherMode = mode === "B&W" ? "Color" : "B&W";
-            const hasOther = p.capabilities.some(
-              (c) => c.toLowerCase() === otherMode.toLowerCase()
-            );
             if (!hasOther) return p;
-            nextCaps = p.capabilities.filter(
-              (c) => c.toLowerCase() !== mode.toLowerCase()
+            nextCaps = p.capabilities.filter((c) =>
+              mode === "B&W" ? !isBwCap(c) : !isColorCap(c)
             );
           } else {
             nextCaps = [...p.capabilities, mode];
           }
-          return { ...p, capabilities: nextCaps };
+          const nextHasBw = nextCaps.some(isBwCap);
+          const nextHasColor = nextCaps.some(isColorCap);
+          const nextPool: PrinterPoolType =
+            nextHasBw && nextHasColor
+              ? "default"
+              : nextHasColor
+                ? "color"
+                : "bw";
+          return { ...p, capabilities: nextCaps, pool: nextPool };
         }
         return p;
       })
@@ -464,9 +497,7 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
 
     try {
       // 1. Save Configured Printers
-      await saveConfiguredPrinters(configuredPrinters).catch((err) => {
-        console.warn("Saving configured printers warning:", err);
-      });
+      await saveConfiguredPrinters(configuredPrinters);
 
       // 2. Update general settings
       let updated = await updateSettings({
@@ -506,7 +537,11 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
       setTimeout(() => setSaveSuccessMessage(""), 4000);
     } catch (err) {
       setSaveErrorMessage(
-        typeof err === "string" ? err : "Failed to save configuration settings."
+        typeof err === "string"
+          ? err
+          : err instanceof Error
+            ? err.message
+            : "Failed to save configuration settings."
       );
     } finally {
       setSaving(false);
@@ -1265,13 +1300,8 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
                       )?.isDefault;
                       const testStatus = testPrintStatus[printerKey];
 
-                      const isBwSelected = printer.capabilities.some(
-                        (c) =>
-                          c.toLowerCase() === "b&w" || c.toLowerCase() === "bw"
-                      );
-                      const isColorSelected = printer.capabilities.some(
-                        (c) => c.toLowerCase() === "color"
-                      );
+                      const isBwSelected = printer.capabilities.some(isBwCap);
+                      const isColorSelected = printer.capabilities.some(isColorCap);
 
                       return (
                         <div
@@ -1385,7 +1415,11 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
                                 onClick={() =>
                                   handleTogglePrintMode(printerKey, "B&W")
                                 }
-                                title="Toggle B&W"
+                                title={
+                                  isBwSelected && !isColorSelected
+                                    ? "At least one print mode must remain enabled"
+                                    : "Toggle B&W"
+                                }
                               >
                                 {isBwSelected && <Check size={10} />}
                                 <span>B&amp;W</span>
@@ -1400,7 +1434,11 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
                                 onClick={() =>
                                   handleTogglePrintMode(printerKey, "Color")
                                 }
-                                title="Toggle Color"
+                                title={
+                                  isColorSelected && !isBwSelected
+                                    ? "At least one print mode must remain enabled"
+                                    : "Toggle Color"
+                                }
                               >
                                 {isColorSelected && <Check size={10} />}
                                 <span>Color</span>
@@ -1497,13 +1535,8 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
                       )?.isDefault;
                       const testStatus = testPrintStatus[printerKey];
 
-                      const isBwSelected = printer.capabilities.some(
-                        (c) =>
-                          c.toLowerCase() === "b&w" || c.toLowerCase() === "bw"
-                      );
-                      const isColorSelected = printer.capabilities.some(
-                        (c) => c.toLowerCase() === "color"
-                      );
+                      const isBwSelected = printer.capabilities.some(isBwCap);
+                      const isColorSelected = printer.capabilities.some(isColorCap);
 
                       return (
                         <div
@@ -1680,6 +1713,11 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
                                   onClick={() =>
                                     handleTogglePrintMode(printerKey, "B&W")
                                   }
+                                  title={
+                                    isBwSelected && !isColorSelected
+                                      ? "At least one print mode must remain enabled"
+                                      : "Toggle B&W"
+                                  }
                                 >
                                   <div className="bento-pill-check">
                                     {isBwSelected && <Check size={12} />}
@@ -1697,6 +1735,11 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
                                   }`}
                                   onClick={() =>
                                     handleTogglePrintMode(printerKey, "Color")
+                                  }
+                                  title={
+                                    isColorSelected && !isBwSelected
+                                      ? "At least one print mode must remain enabled"
+                                      : "Toggle Color"
                                   }
                                 >
                                   <div className="bento-pill-check">
