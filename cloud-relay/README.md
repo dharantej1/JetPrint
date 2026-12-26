@@ -26,11 +26,15 @@ npm test
 
 ## Payment setup
 
-Configure and test Razorpay keys on each kiosk in **Razorpay Configuration**. Live checkout requires a connected kiosk advertising `payments_ready`. Remove the old relay credentials and webhook subscription when upgrading. For simulated payments, explicitly set `DEV_MODE=true` on a development relay.
+No Razorpay webhooks are used. When upgrading from an older relay-hosted setup, remove all old `cloud-relay` Razorpay environment variables (`RAZORPAY_*`) and delete any legacy `/api/webhooks/razorpay` webhook subscription in the Razorpay Dashboard.
 
-The relay forwards `create_order` and `verify_payment` requests over the authenticated WebSocket with a 12-second timeout. The kiosk polls pending orders and sends `payment_captured` if the browser callback is missed. Unstarted paid sessions expire after 60 minutes by default. The kiosk also refunds owner-cancelled paid jobs.
+On each kiosk:
+1. In the Razorpay Dashboard, verify **Account & Settings → Payments and refunds → Capture and refund settings → Auto-capture all payments**, and ensure the **Test Mode / Live Mode** toggle matches the keys you generate.
+2. Enter the **Key ID** and **Key Secret** in **Owner Settings → Razorpay Configuration** and click **Test Keys**. Leave `DEV_MODE=false` on the relay for real checkout (or explicitly set `DEV_MODE=true` on a development relay for simulated payments).
 
-Keep `UPLOAD_DIR` on persistent storage. The relay removes expired uploads and stores confirmed refund receipts in `.refunds` for 36 hours. Customers can check `status`, `refund_id` and `amount_paise` on the status endpoint. See the [payment protocol](../DEVELOPER_DOCS.md#payment-routing-and-refunds) for details.
+Live checkout requires a connected kiosk advertising `payments_ready`. The relay forwards `create_order` and `verify_payment` requests over the authenticated WebSocket with a 12-second timeout. If the browser callback is missed, the kiosk background worker polls `GET /v1/orders/{id}/payments` on pending orders and sends `payment_captured` until dispatch succeeds. Unstarted paid sessions expire after 60 minutes by default, and cancelling a pending or failed paid job queues an automatic full refund with persistent idempotency retries until Razorpay reports `processed`.
+
+Keep `UPLOAD_DIR` on persistent storage. The relay removes expired uploads and stores confirmed refund receipts in `.refunds` for 36 hours. Customers can check `status`, `refund_id` and `amount_paise` on the status endpoint, and the kiosk replays refund confirmations until it receives `refund_ack`. See the [payment protocol](../DEVELOPER_DOCS.md#payment-routing-and-refunds) for details.
 
 ## Environment Variables
 
@@ -72,17 +76,18 @@ Cloud Relay includes an automated pre-flight analysis and document normalization
 When a kiosk connects to `/ws`, it identifies itself using one of two messages based on token availability:
 
 - **Register (`type: 'register'`)**:
-  Sent when the kiosk has no active auth token (first launch, after resetting machine identity, or when re-registering).
+  Sent when the kiosk has no active auth token (first launch, after `reset_machine_identity`, or offline re-registration after a relay restart).
   ```json
   {
     "type": "register",
     "machine_id": "kiosk_abcd",
+    "payments_ready": true,
     "pricing": { "bwPerPagePaise": 200, "colorPerPagePaise": 1000, "shopName": "Shop" },
     "supportedPaperSizes": ["A4", "A3"]
   }
   ```
-  - **Deterministic `preferredMachineId` Preservation**: The relay preserves the kiosk's supplied `machine_id` rather than replacing it with a newly generated random ID.
-  - Generates a fresh `authToken`, marks the kiosk online, registers supported paper sizes, sends back a `registered` message, and immediately flushes unacknowledged pending jobs.
+  - **Deterministic `preferredMachineId` Preservation**: The relay preserves the kiosk's supplied `machine_id` rather than replacing it with a newly generated random ID, keeping QR codes stable across re-registrations.
+  - Generates a fresh `authToken`, marks the kiosk online, registers `payments_ready` and supported paper sizes, sends back a `registered` message, and immediately flushes unacknowledged pending jobs.
 
 - **Authenticate (`type: 'auth'`)**:
   Sent on normal connections when the kiosk has a saved `auth_token`.
@@ -91,6 +96,7 @@ When a kiosk connects to `/ws`, it identifies itself using one of two messages b
     "type": "auth",
     "machine_id": "kiosk_abcd",
     "auth_token": "tok_...",
+    "payments_ready": true,
     "pricing": { "bwPerPagePaise": 200, "colorPerPagePaise": 1000 },
     "supportedPaperSizes": ["A4", "A3"]
   }
@@ -111,11 +117,13 @@ To ensure print jobs paid while the desktop app is closed or offline are never l
 
 ### Kiosk -> Relay Messages
 
-- **Register**: `{ "type": "register", "machine_id"?: string, "pricing": { "bwPerPagePaise": 200, "colorPerPagePaise": 1000, "shopName": "My Shop" }, "supportedPaperSizes"?: string[] }`
-- **Authenticate**: `{ "type": "auth", "machine_id": string, "auth_token"?: string, "pricing": { ... }, "supportedPaperSizes"?: string[] }`
+- **Register**: `{ "type": "register", "machine_id"?: string, "payments_ready"?: boolean, "pricing": { "bwPerPagePaise": 200, "colorPerPagePaise": 1000, "shopName": "My Shop" }, "supportedPaperSizes"?: string[] }`
+- **Authenticate**: `{ "type": "auth", "machine_id": string, "auth_token"?: string, "payments_ready"?: boolean, "pricing": { ... }, "supportedPaperSizes"?: string[] }`
 - **Update Pricing**: `{ "type": "pricing_update", "bwPerPagePaise": 300, "colorPerPagePaise": 1200, "shopName": "My Shop" }`
+- **Payment Result**: `{ "type": "payment_result", "request_id": string, "job_id": string, "order_id"?: string, "key_id"?: string, "expires_at"?: number, "error"?: string }`
+- **Payment Captured**: `{ "type": "payment_captured", "job_id": string, "order_id": string, "payment_id": string, "expires_at": number }`
 - **Job Ack**: `{ "type": "job_ack", "job_id": "job_..." }`
-- **Job Status Update**: `{ "type": "job_status_update", "job_id": "job_...", "status": "printing" | "printed" | "failed" | "cancelled" | "expired" | "pending_refund" | "refunded", "error"?: string }`
+- **Job Status Update**: `{ "type": "job_status_update", "job_id": "job_...", "status": "printing" | "printed" | "failed" | "cancelled" | "expired" | "pending_refund" | "refunded", "amount_paise"?: number, "refund_id"?: string, "error"?: string }`
 - **Ping**: `{ "type": "ping" }`
 
 ### Relay -> Kiosk Messages
@@ -123,6 +131,8 @@ To ensure print jobs paid while the desktop app is closed or offline are never l
 - **Registered**: `{ "type": "registered", "machine_id": "...", "auth_token": "...", "pricing": { ... }, "supportedPaperSizes": [...] }`
 - **Auth OK**: `{ "type": "auth_ok", "machine_id": "...", "auth_token": "...", "pricing": { ... }, "supportedPaperSizes": [...] }`
 - **Pricing Ack**: `{ "type": "pricing_ack", "pricing": { ... } }`
+- **Payment RPC (`create_order` / `verify_payment`)**: `{ "type": "create_order" | "verify_payment", "request_id": string, "job_id": string, ... }`
+- **Refund Ack**: `{ "type": "refund_ack", "job_id": "job_...", "refund_id": "rfnd_..." }`
 - **Job Dispatch**:
   ```json
   {

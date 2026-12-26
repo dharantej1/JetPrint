@@ -143,7 +143,9 @@ Customers never need to download an application, join a local Wi-Fi network, or 
 - **Orientation Fidelity & EXIF Correction:** Detects smartphone camera EXIF rotation tags (tags 1, 3, 6, 8) and document viewports automatically, pre-normalizing landscape, portrait, and rotated images into print-ready layouts.
 - **Native OS & PDFKit Spooling:** Prints PDFs and converted images on macOS via native PDFKit (`NSPrintOperation`) and sanitized CUPS properties on Linux, bypassing driver manual-feed prompts and orientation clipping.
 - **Dynamic Per-Page Pricing:** Pricing syncs in real-time from the kiosk's local settings (B&W per-page, Color per-page, and custom shop branding).
-- **Direct UPI & Razorpay Checkout:** The kiosk creates orders, checks signatures and confirms capture. Configure and test your keys in **Owner Settings → Razorpay Configuration**.
+- **Direct UPI & Razorpay Checkout:** The kiosk creates orders, checks signatures, and confirms capture directly — **no Razorpay webhook is needed** (if upgrading from an older relay-based setup, delete any old `/api/webhooks/razorpay` webhook subscription in Razorpay).
+  - **Razorpay Dashboard:** As account owner, enable **Account & Settings → Payments and refunds → Capture and refund settings → Auto-capture all payments**, and make sure the **Test Mode / Live Mode** toggle matches the keys entered in the kiosk.
+  - **Kiosk Setup:** Enter your Key ID & Key Secret in First-Run Setup or **Owner Settings → Razorpay Configuration**, click **Test Keys**, and adjust the print session timeout if needed (60 minutes by default; expired or owner-cancelled pending/failed paid jobs trigger automatic refunds).
 - **Built-in Dev Mode:** Set `DEV_MODE=true` on a development relay to simulate payments. Production checkout requires an online kiosk with its own keys.
 
 <table>

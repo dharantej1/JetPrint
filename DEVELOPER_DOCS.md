@@ -52,11 +52,17 @@ Kiosk UI & Print Engines (desktop-kiosk/src/ + printer.rs + macos_print.m)
 
 ### Payment routing and refunds
 
-Deploy both components together. Remove the previous payment environment variables and webhook subscription. On each kiosk, configure a Razorpay account with automatic capture and use **Test Keys**. Leave `DEV_MODE=false` for real checkout and Razorpay test accounts.
+Deploy both components together. No Razorpay webhooks are used: when upgrading from a relay-hosted Razorpay setup, remove all old `cloud-relay` Razorpay environment variables (`RAZORPAY_*`) and delete any legacy `/api/webhooks/razorpay` webhook subscription in the Razorpay Dashboard.
 
-The kiosk advertises `payments_ready` during registration and authentication. Live checkout requires a ready socket. The relay sends `create_order` and `verify_payment` requests and waits up to 12 seconds for a matching `payment_result`. Only the public key ID goes to Checkout. The kiosk checks the signature, order, INR amount and capture status. It polls recent orders to recover missing callbacks and sends `payment_captured` until dispatch succeeds.
+On each kiosk, configure a Razorpay account with automatic capture enabled:
+1. In the Razorpay Dashboard, verify **Account & Settings → Payments and refunds → Capture and refund settings → Auto-capture all payments**.
+2. Ensure the Dashboard **Test Mode / Live Mode** toggle matches the API keys you generate.
+3. In the kiosk **Owner Settings → Razorpay Configuration**, enter the **Key ID** and **Key Secret** and click **Test Keys** (`test_razorpay_keys` validates credentials via `GET /v1/orders?count=1`). Leave `DEV_MODE=false` on the relay for real checkout and Razorpay Test Keys.
 
-The kiosk stores the encrypted secret and payment state in SQLite. Unstarted sessions expire after 60 minutes by default. Cancelling a pending or failed paid job also queues a full refund. A print failure alone requires owner review. Retries use a persistent idempotency key and exponential backoff. The kiosk checks pending refunds by ID until Razorpay reports `processed`.
+The kiosk advertises `payments_ready` during registration and authentication. Live checkout requires a ready socket:
+- **Order & Verification (`create_order`, `verify_payment`)**: The relay sends `create_order` and `verify_payment` requests over `/ws` and waits up to 12 seconds for a matching `payment_result`. Only the public `key_id` is sent to Checkout. On `verify_payment`, the kiosk verifies the HMAC-SHA256 signature (`order_id|payment_id`) and queries `GET /v1/orders/{id}/payments` to confirm `status == "captured"`, `amount`, `currency == "INR"`, and `order_id`.
+- **Background Polling Fallback (`payment_captured`)**: If the browser Checkout callback is missed or the kiosk was offline, the kiosk background worker polls `GET /v1/orders/{id}/payments` on pending orders (every 30 seconds before checkout expiry, every 30 minutes after, dropping uncaptured orders 48 hours past deadline) and sends `payment_captured` over `/ws` until job dispatch succeeds.
+- **Auto-Refunds**: The kiosk stores the AES-256-GCM encrypted secret and payment state in SQLite. Unstarted paid sessions expire after 60 minutes by default (`session_timeout_minutes`), and cancelling a pending or failed paid job (`cancel_job`) also queues a full refund. A print failure alone requires owner review. Refund retries use `POST /v1/payments/{id}/refund` with a persistent `X-Refund-Idempotency` key and exponential backoff, then poll `GET /v1/refunds/{id}` until Razorpay reports `processed`.
 
 The relay removes expired and refunded uploads and clears their OTPs. It stores confirmed receipts under `UPLOAD_DIR/.refunds` for 36 hours. Use persistent storage for that directory across deployments. Active jobs and the kiosk registry remain in memory. The status endpoint returns `pending_refund` or `refunded`, `amount_paise` and the confirmed `refund_id`. The kiosk replays confirmations until it receives `refund_ack`.
 
@@ -102,8 +108,8 @@ When a kiosk connects to `/ws`, it establishes its identity using either a regis
 
 - **Registration (`type: 'register'`)**:
   Sent when the kiosk lacks an active authentication token (e.g., initial startup, factory reset, or after `reset_machine_identity`).
-  - **Deterministic `preferredMachineId` Preservation**: If the kiosk transmits a `machine_id` (the client's hardware/persisted identity), the relay honors and preserves it rather than assigning a random machine ID.
-  - The relay generates a new `authToken`, stores the pricing and paper size capabilities, marks the machine online, responds with `registered`, and immediately initiates an unacknowledged job flush.
+  - **Deterministic `preferredMachineId` Preservation**: If the kiosk transmits a `machine_id` (its persisted SQLite identity, including during offline re-registration after an in-memory relay restart or `reset_machine_identity`), the relay honors and preserves it rather than assigning a random machine ID, keeping QR codes stable.
+  - The relay generates a new `authToken`, stores `payments_ready`, pricing, and paper size capabilities, marks the machine online, responds with `registered`, and immediately initiates an unacknowledged job flush.
 - **Authentication (`type: 'auth'`)**:
   Sent during standard reconnects when the kiosk has a persisted `auth_token`.
   - The relay verifies the token against its registry. If valid, it responds with `auth_ok` and flushes any pending unacknowledged jobs.
@@ -123,16 +129,20 @@ If the kiosk disconnects during checkout, it resumes polling pending orders on s
    Upon receiving `job_ack` (or a terminal `job_status_update` of `printing`, `printed`, `failed`, or `cancelled`), the relay marks the job as acknowledged (`job.acknowledged = true`, `job.acknowledgedAt = Date.now()`), removing it from subsequent reconnection flushes.
 
 **Kiosk → Relay Messages:**
-- `register`: `{ "type": "register", "machine_id"?: string, "pricing": { "bwPerPagePaise", "colorPerPagePaise", "shopName"? }, "supportedPaperSizes"?: string[] }`
-- `auth`: `{ "type": "auth", "machine_id": string, "auth_token"?: string, "pricing": { "bwPerPagePaise", "colorPerPagePaise" }, "supportedPaperSizes"?: string[] }`
+- `register`: `{ "type": "register", "machine_id"?: string, "payments_ready"?: boolean, "pricing": { "bwPerPagePaise", "colorPerPagePaise", "shopName"? }, "supportedPaperSizes"?: string[] }`
+- `auth`: `{ "type": "auth", "machine_id": string, "auth_token"?: string, "payments_ready"?: boolean, "pricing": { "bwPerPagePaise", "colorPerPagePaise" }, "supportedPaperSizes"?: string[] }`
 - `pricing_update`: `{ "type": "pricing_update", "bwPerPagePaise": number, "colorPerPagePaise": number, "shopName"?: string }`
+- `payment_result`: `{ "type": "payment_result", "request_id": string, "job_id": string, "order_id"?: string, "key_id"?: string, "expires_at"?: number, "error"?: string }`
+- `payment_captured`: `{ "type": "payment_captured", "job_id": string, "order_id": string, "payment_id": string, "expires_at": number }`
 - `job_ack`: `{ "type": "job_ack", "job_id": string }`
-- `job_status_update`: `{ "type": "job_status_update", "job_id": string, "status": "printing" | "printed" | "failed" | "cancelled" | "expired" | "pending_refund" | "refunded", "error"?: string }`
+- `job_status_update`: `{ "type": "job_status_update", "job_id": string, "status": "printing" | "printed" | "failed" | "cancelled" | "expired" | "pending_refund" | "refunded", "amount_paise"?: number, "refund_id"?: string, "error"?: string }`
 - `ping`: `{ "type": "ping" }`
 
 **Relay → Kiosk Messages:**
 - `registered` / `auth_ok`: `{ "type": "registered" | "auth_ok", "machine_id": string, "auth_token": string, "pricing": { ... }, "supportedPaperSizes": [...] }`
 - `pricing_ack`: `{ "type": "pricing_ack", "pricing": { ... } }`
+- `create_order` / `verify_payment`: `{ "type": "create_order" | "verify_payment", "request_id": string, "job_id": string, ... }`
+- `refund_ack`: `{ "type": "refund_ack", "job_id": string, "refund_id": string }`
 - `job_dispatch`:
   ```json
   {

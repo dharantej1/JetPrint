@@ -14,7 +14,7 @@
 - [2. Storage Location, Reinstalling & Upgrading](#2-storage-location-reinstalling--upgrading)
   - [Storage Directory Structure](#storage-directory-structure)
   - ["Keep Previous Data" vs "Start Fresh"](#keep-previous-data-vs-start-fresh)
-- [3. First-Run Setup Wizard (5 Steps)](#3-first-run-setup-wizard-3-steps)
+- [3. First-Run Setup Wizard (5 Steps)](#3-first-run-setup-wizard-5-steps)
 - [4. Understanding the Connection Status Pill](#4-understanding-the-connection-status-pill)
 - [5. Dedicated Owner Settings Workspace](#5-dedicated-owner-settings-workspace)
 - [6. Printers & Multi-Printer Pools (Managing 10–20+ Printers)](#6-printers--multi-printer-pools-managing-1020-printers)
@@ -49,14 +49,14 @@ Download the installer for your OS from the GitHub Releases page, connect your p
    - In **Finder → Applications**, right-click **JetPrint** and choose **Open**, then click **Open**.
    - Or go to **System Settings → Privacy & Security** and click **Open Anyway**.
 4. **Add your printer**: Open **System Settings → Printers & Scanners**, add your printer, and print a test page.
-5. **Launch**: Open **JetPrint** from Applications, complete the [First-Run Setup Wizard](#3-first-run-setup-wizard-3-steps), and confirm the status pill shows **Relay Online**.
+5. **Launch**: Open **JetPrint** from Applications, complete the [First-Run Setup Wizard](#3-first-run-setup-wizard-5-steps), and confirm the status pill shows **Relay Online**.
 
 ### Windows (10 / 11)
 
 1. **Download & install**: Run the **`.exe`** (NSIS) or **`.msi`** installer from the release page.
 2. **If Windows SmartScreen warns you**: Click **More info → Run anyway**.
 3. **Add your printer**: Open **Settings → Bluetooth & devices → Printers & scanners**, confirm your printer is listed, and print a test page.
-4. **Launch**: Open **JetPrint** from the Start Menu, complete the [First-Run Setup Wizard](#3-first-run-setup-wizard-3-steps), and verify **Relay Online** in the header.
+4. **Launch**: Open **JetPrint** from the Start Menu, complete the [First-Run Setup Wizard](#3-first-run-setup-wizard-5-steps), and verify **Relay Online** in the header.
 
 ### Linux (Ubuntu / Debian & AppImage)
 
@@ -73,7 +73,7 @@ Download the installer for your OS from the GitHub Releases page, connect your p
      ```
      *Requires `libwebkit2gtk-4.1-0` and `libcups2` on minimal systems (`sudo apt install libwebkit2gtk-4.1-0 libcups2`).*
 2. **Add your printer**: Use **System Settings → Printers** or the CUPS web interface at `http://localhost:631`.
-3. **Launch**: Open **JetPrint** from the app menu, complete the [First-Run Setup Wizard](#3-first-run-setup-wizard-3-steps), and verify **Relay Online** in the header.
+3. **Launch**: Open **JetPrint** from the app menu, complete the [First-Run Setup Wizard](#3-first-run-setup-wizard-5-steps), and verify **Relay Online** in the header.
 
 ### Raspberry Pi (Raspberry Pi OS 64-bit & ARM64)
 
@@ -136,7 +136,7 @@ To operate the Raspberry Pi as a dedicated appliance that launches JetPrint on b
   - Or in the desktop menu, navigate to **Preferences → Raspberry Pi Configuration → Display** and turn off **Screen Blanking**.
 
 - **Launch & Wizard**:
-  Reboot (`sudo reboot`) or launch **JetPrint** from the application menu or terminal (`jetprint`). Complete the [First-Run Setup Wizard](#3-first-run-setup-wizard-3-steps), configure pricing and your printer, and verify that the status pill shows **Relay Online**.
+  Reboot (`sudo reboot`) or launch **JetPrint** from the application menu or terminal (`jetprint`). Complete the [First-Run Setup Wizard](#3-first-run-setup-wizard-5-steps), configure pricing and your printer, and verify that the status pill shows **Relay Online**.
 
 ---
 
@@ -179,7 +179,14 @@ Appears automatically on first launch or after **Start Fresh**:
    - **Per-Page Pricing (₹)**: Set **B&W** (default `2.00`) and **Color** (default `10.00`) prices.
    - **Cloud Relay URL**: Enter your relay server address (defaults to `http://localhost:3000`; use a public `https://` URL in production or your LAN IP like `http://192.168.1.50:3000` for Wi-Fi testing).
    - Click **Save & Continue**.
-5. **Step 5 — Set Up Payments**. Enter your Razorpay key ID and secret, click **Test Keys**, then **Save & Launch Kiosk**. Use **Skip for Now** to configure this later in **Owner Settings → Razorpay Configuration**. Checkout stays unavailable until the kiosk has keys and is online. A test relay can explicitly enable simulated payments with `DEV_MODE=true`.
+5. **Step 5 — Set Up Payments**:
+   - **In Razorpay Dashboard** *(as account owner)*:
+     - Go to **Account & Settings → Payments and refunds → Capture and refund settings → Auto-capture all payments**.
+     - Confirm the Dashboard **Test Mode / Live Mode** toggle matches the keys you enter in the kiosk (`rzp_test_...` vs `rzp_live_...`).
+     - **No Razorpay webhook is needed** — the kiosk creates orders, verifies signatures, and confirms capture directly. If upgrading from an older relay-based setup, delete any old `/api/webhooks/razorpay` webhook subscription in Razorpay.
+   - **In Kiosk Setup**:
+     - Enter your Razorpay **Key ID** and **Key Secret**, click **Test Keys**, then click **Save & Launch Kiosk**.
+     - Use **Skip for Now** to configure this later in **Owner Settings → Razorpay Configuration**. Checkout stays unavailable until the kiosk has keys and is online. A test relay can explicitly enable simulated payments with `DEV_MODE=true`.
 
 ### Paid sessions and refunds
 
