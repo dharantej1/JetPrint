@@ -35,4 +35,7 @@ futures-util = "0.3"
 chrono = { version = "0.4", features = ["serde"] }
 machine-uid = "0.6.0"
 sha2 = "0.10"
+ring = "0.17"
+hex = "0.4"
+hmac = "0.12"
 

@@ -24,19 +24,25 @@ Run automated tests:
 npm test
 ```
 
+## Payment setup
+
+Configure and test Razorpay keys on each kiosk in **Razorpay Configuration**. Live checkout requires a connected kiosk advertising `payments_ready`. Remove the old relay credentials and webhook subscription when upgrading. For simulated payments, explicitly set `DEV_MODE=true` on a development relay.
+
+The relay forwards `create_order` and `verify_payment` requests over the authenticated WebSocket with a 12-second timeout. The kiosk polls pending orders and sends `payment_captured` if the browser callback is missed. Unstarted paid sessions expire after 60 minutes by default. The kiosk also refunds owner-cancelled paid jobs.
+
+Keep `UPLOAD_DIR` on persistent storage. The relay removes expired uploads and stores confirmed refund receipts in `.refunds` for 36 hours. Customers can check `status`, `refund_id` and `amount_paise` on the status endpoint. See the [payment protocol](../DEVELOPER_DOCS.md#payment-routing-and-refunds) for details.
+
 ## Environment Variables
 
 | Variable | Description | Default |
 |---|---|---|
 | `PORT` | HTTP & WebSocket server port | `3000` |
 | `PUBLIC_URL` | Public base URL for file download links | Auto-detected from request host |
-| `RAZORPAY_KEY_ID` | Razorpay Key ID (omit for Dev/Test mode) | `""` |
-| `RAZORPAY_KEY_SECRET` | Razorpay Key Secret (omit for Dev/Test mode) | `""` |
-| `RAZORPAY_WEBHOOK_SECRET` | HMAC-SHA256 secret for `POST /api/webhooks/razorpay` | `""` |
+| `DEV_MODE` | Enable simulated payments for development only | `false` |
 | `DEFAULT_BW_PRICE_PAISE` | Default B&W price per page in paise | `200` (₹2.00) |
 | `DEFAULT_COLOR_PRICE_PAISE` | Default Color price per page in paise | `1000` (₹10.00) |
 | `UPLOAD_DIR` | Temporary directory for uploaded files | `./uploads` |
-| `FILE_TTL_MS` | File retention TTL in milliseconds | `3600000` (1 hour) |
+| `FILE_TTL_MS` | Unpaid checkout lifetime in milliseconds | `3600000` (1 hour) |
 
 ## Orientation Fidelity & Document Pre-Flight
 
@@ -56,8 +62,8 @@ Cloud Relay includes an automated pre-flight analysis and document normalization
 - `POST /api/jobs` — Multipart upload (`files`, `machine_id`, `copies`, `color`), PDF page count detection, cost calculation, Razorpay/Dev order creation
 - `GET /api/jobs/:jobId/status` — Poll payment status & retrieve 6-digit OTP once paid
 - `GET /api/jobs/:jobId/files/:fileId` — Kiosk-authenticated file download (`Authorization: Bearer <auth_token>` or `?token=<auth_token>`)
-- `POST /api/webhooks/razorpay` — Razorpay webhook (`payment.captured` / `order.paid`) with `x-razorpay-signature` verification, 6-digit OTP generation, and WebSocket `job_dispatch`
-- `POST /api/dev/jobs/:jobId/pay` — Dev/Test mode payment simulation (disabled when Razorpay keys are set)
+- `POST /api/jobs/:jobId/verify` — Route Checkout details to the kiosk for signature and capture verification.
+- `POST /api/dev/jobs/:jobId/pay` — Dev/Test mode payment simulation (requires explicit `DEV_MODE=true`)
 
 ## WebSocket Protocol (`/ws`)
 
@@ -90,14 +96,14 @@ When a kiosk connects to `/ws`, it identifies itself using one of two messages b
   }
   ```
   - If valid, responds with `auth_ok` and flushes unacknowledged pending jobs.
-  - If the kiosk sends `auth` without a token, the relay re-issues a new token and authenticates the kiosk without dropping machine identity.
+  - An existing machine ID requires the saved token. A second registration cannot take over its payment and document routing.
 
 ### Offline Job Delivery & Acknowledgement Lifecycle
 
 To ensure print jobs paid while the desktop app is closed or offline are never lost:
 
 1. **Unacknowledged Job Flush on Connect/Reconnect**:
-   When customer payment settles (via Razorpay webhook or dev pay) while a kiosk is disconnected, the job is generated with an OTP and held in the relay store. Upon kiosk connection (`register` or `auth`), the relay immediately calls `flushPendingJobs(machineId)`. This queries `getUnacknowledgedPaidJobs(machineId)`—retrieving all jobs in `paid` or `dispatched` state that have not yet been acknowledged (`job.acknowledged !== true`)—and dispatches them over `/ws`.
+   The relay holds paid jobs in memory. Upon kiosk connection (`register` or `auth`), the relay immediately calls `flushPendingJobs(machineId)`. This queries `getUnacknowledgedPaidJobs(machineId)`—retrieving all jobs in `paid` or `dispatched` state that have not yet been acknowledged (`job.acknowledged !== true`)—and dispatches them over `/ws`.
 2. **Kiosk Acknowledgement (`job_ack`)**:
    Once the kiosk downloads all job files and commits the job record to local SQLite, it sends `{ "type": "job_ack", "job_id": "job_..." }` over WebSocket.
 3. **Relay Acknowledgement Tracking**:
@@ -109,7 +115,7 @@ To ensure print jobs paid while the desktop app is closed or offline are never l
 - **Authenticate**: `{ "type": "auth", "machine_id": string, "auth_token"?: string, "pricing": { ... }, "supportedPaperSizes"?: string[] }`
 - **Update Pricing**: `{ "type": "pricing_update", "bwPerPagePaise": 300, "colorPerPagePaise": 1200, "shopName": "My Shop" }`
 - **Job Ack**: `{ "type": "job_ack", "job_id": "job_..." }`
-- **Job Status Update**: `{ "type": "job_status_update", "job_id": "job_...", "status": "printing" | "printed" | "failed" | "cancelled", "error"?: string }`
+- **Job Status Update**: `{ "type": "job_status_update", "job_id": "job_...", "status": "printing" | "printed" | "failed" | "cancelled" | "expired" | "pending_refund" | "refunded", "error"?: string }`
 - **Ping**: `{ "type": "ping" }`
 
 ### Relay -> Kiosk Messages

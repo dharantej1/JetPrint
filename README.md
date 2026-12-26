@@ -75,7 +75,7 @@ Written in pure Rust on Tauri v2 with local SQLite, native CUPS and Windows spoo
 <td width="33%" valign="top">
 
 ### Private & Yours
-GNU AGPL v3 licensed with zero cloud lock-in. Print files download straight to your kiosk storage (`~/Documents/JetPrint KIOSK`) and are automatically deleted after 48 hours. Kiosk settings are protected by Argon2id passwords and a 12-word BIP-39 recovery seed phrase.
+GNU AGPL v3 licensed with zero cloud lock-in. Print files download straight to your kiosk storage (`~/Documents/JetPrint KIOSK`) and are deleted on printing, cancellation or session expiry. Kiosk settings are protected by Argon2id passwords and a 12-word BIP-39 recovery seed phrase.
 
 </td>
 </tr>
@@ -143,8 +143,8 @@ Customers never need to download an application, join a local Wi-Fi network, or 
 - **Orientation Fidelity & EXIF Correction:** Detects smartphone camera EXIF rotation tags (tags 1, 3, 6, 8) and document viewports automatically, pre-normalizing landscape, portrait, and rotated images into print-ready layouts.
 - **Native OS & PDFKit Spooling:** Prints PDFs and converted images on macOS via native PDFKit (`NSPrintOperation`) and sanitized CUPS properties on Linux, bypassing driver manual-feed prompts and orientation clipping.
 - **Dynamic Per-Page Pricing:** Pricing syncs in real-time from the kiosk's local settings (B&W per-page, Color per-page, and custom shop branding).
-- **Direct UPI & Razorpay Checkout:** Integrates seamlessly with Razorpay UPI payment gateway; webhook endpoints verify transactions using HMAC-SHA256 signatures before generating print tickets.
-- **Built-in Dev Mode:** When Razorpay credentials are not configured, JetPrint automatically runs in sandbox simulation mode so you can test complete end-to-end printing flows for free.
+- **Direct UPI & Razorpay Checkout:** The kiosk creates orders, checks signatures and confirms capture. Configure and test your keys in **Owner Settings → Razorpay Configuration**.
+- **Built-in Dev Mode:** Set `DEV_MODE=true` on a development relay to simulate payments. Production checkout requires an online kiosk with its own keys.
 
 <table>
 <tr>
@@ -251,7 +251,7 @@ JetPrint stores all local state in the user's standard documents folder (`~/Docu
 - `jetprint.db`: High-performance SQLite database tracking jobs, configuration, and audit logs.
 - `jobs/`: Local copies of downloaded PDFs and images queued for physical printing.
 - `logs/jetprint.log`: Rolling diagnostic log file capturing system, printer, and WebSocket events.
-- **Automated 48-Hour Cleanup:** Background worker automatically purges cached print files older than 48 hours to prevent storage exhaustion and protect user privacy.
+- **Automatic refunds** — Paid jobs that never start printing expire after 60 minutes by default. Owner cancellation of pending or failed paid jobs also triggers a refund. Interrupted prints require owner review.
 
 </td>
 <td width="50%" valign="top">
@@ -284,7 +284,7 @@ JetPrint is organized as a modular repository separating the cloud relay facade 
 
 | Component | Path | Tech Stack | Responsibility |
 |---|---|---|---|
-| **Cloud Relay** | [`cloud-relay/`](cloud-relay/) | Node.js, Express, `ws`, `pdf-lib`, Razorpay | Serves mobile upload UI, counts PDF pages, manages UPI orders, verifies webhooks, pushes OTPs over WebSocket, flushes unacknowledged offline jobs, and serves active-jobs / OTP fallback endpoints. |
+| **Cloud Relay** | [`cloud-relay/`](cloud-relay/) | Node.js, Express, `ws`, `pdf-lib` | Serves mobile upload UI, counts PDF pages, routes payment requests to the kiosk, pushes OTPs over WebSocket, flushes unacknowledged offline jobs, and serves active-jobs / OTP fallback endpoints. |
 | **Kiosk Core (Rust)** | [`desktop-kiosk/src-tauri/`](desktop-kiosk/src-tauri/) | Tauri v2, `rusqlite`, `printers`, `argon2`, `bip39`, `tokio` | Native OS printer spooling (CUPS & WinSpool), SQLite storage, WebSocket client with re-registration & `job_ack`, 3-attempt download retry backoff, on-demand OTP fallback, active jobs sync, 48h cleanup, and Minisign updater. |
 | **Kiosk UI (React)** | [`desktop-kiosk/src/`](desktop-kiosk/src/) | React 18, TypeScript, Vite, Lucide | Self-Service touch keypad, QR display, Owner Mode print queue with cloud job sync, Rush Hour Auto-Print, and Dedicated Settings Workspace. |
 | **Release Pipeline** | [`.github/workflows/`](.github/workflows/) | GitHub Actions, Tauri Action, Minisign | Multi-platform build matrix, artifact signing, and unified `latest.json` updater manifest consolidation. |
@@ -315,7 +315,7 @@ npm install
 npm run dev
 ```
 
-*Runs on `http://localhost:3000`. Leave `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET` blank to use simulated payment mode.*
+*Runs on `http://localhost:3000`. Set `DEV_MODE=true` in the relay’s local `.env` only for simulated payments.*
 
 ### 2. Launch Desktop Kiosk
 

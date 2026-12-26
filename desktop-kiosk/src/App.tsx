@@ -33,6 +33,9 @@ import { useKioskLayout } from "./hooks/useKioskLayout";
 
 const FALLBACK_STATE: KioskState = {
   machineId: "LOADING",
+  razorpayKeyId: null,
+  hasRazorpaySecret: false,
+  sessionTimeoutMinutes: 60,
   relayUrl: "http://localhost:3000",
   qrRelayUrl: "http://localhost:3000",
   bwPricePaise: 200,
@@ -342,9 +345,7 @@ const KioskApp: React.FC = () => {
   const enqueueJobForPrint = useCallback(
     (job: PrintJob, printer?: string, overrides?: Record<string, string>) => {
       if (
-        job.status === "printed" ||
-        job.status === "cancelled" ||
-        job.status === "expired"
+        job.status !== "pending" && job.status !== "failed"
       ) {
         return;
       }
@@ -516,6 +517,15 @@ const KioskApp: React.FC = () => {
       runUpdateCheck(true);
     }, 3500);
 
+    // Local expiry and refund confirmations also happen while the relay is offline.
+    const queueTimer = window.setInterval(() => {
+      if (kioskModeRef.current !== "owner") return;
+      const date = selectedDateRef.current;
+      void listJobs(undefined, date ?? undefined).then(next => {
+        if (active && date === selectedDateRef.current) setJobs(next);
+      }).catch(() => {});
+    }, 5000);
+
     const updateTimer = window.setInterval(() => {
       runUpdateCheck(true);
     }, 4 * 60 * 60 * 1000);
@@ -524,6 +534,7 @@ const KioskApp: React.FC = () => {
       active = false;
       window.clearTimeout(startupTimer);
       window.clearInterval(updateTimer);
+      window.clearInterval(queueTimer);
       unlisteners.forEach((fn) => fn());
     };
   }, [loadState, runUpdateCheck]);
@@ -673,7 +684,7 @@ const KioskApp: React.FC = () => {
       setLoadError(
         typeof err === "string"
           ? err
-          : "Failed to re-register kiosk machine ID."
+          : "Failed to re-register kiosk machine."
       );
     } finally {
       setReRegistering(false);
@@ -808,8 +819,8 @@ const KioskApp: React.FC = () => {
           }}
         >
           <span>
-            Relay authentication failed ({relayAuthError}). Re-register to
-            generate a new machine ID and clear the stale token.
+            Relay authentication failed ({relayAuthError}). Clear the stale
+            token and re-register this machine.
           </span>
           <button
             type="button"

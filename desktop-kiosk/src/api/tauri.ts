@@ -38,6 +38,10 @@ export async function resetPasswordWithPhrase(
   });
 }
 
+export async function testRazorpayKeys(keyId: string, keySecret: string): Promise<void> {
+  return invoke("test_razorpay_keys", { keyId, keySecret });
+}
+
 export async function updateSettings(
   settings: UpdateSettingsInput
 ): Promise<KioskState> {
@@ -71,12 +75,7 @@ export async function getConfiguredPrinters(): Promise<ConfiguredPrinter[]> {
 export async function saveConfiguredPrinters(
   printers: ConfiguredPrinter[]
 ): Promise<ConfiguredPrinter[]> {
-  try {
-    return await invoke<ConfiguredPrinter[]>("save_configured_printers", { printers });
-  } catch (err) {
-    console.warn("save_configured_printers note:", err);
-    return printers;
-  }
+  return invoke<ConfiguredPrinter[]>("save_configured_printers", { printers });
 }
 
 export async function testPrint(printerName: string): Promise<string> {

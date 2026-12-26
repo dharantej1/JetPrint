@@ -29,10 +29,10 @@ Customer Mobile Browser
   │  1. Scans QR -> GET /upload?machine_id=<id>
   │  2. Fetches pricing -> GET /api/machines/:machineId
   │  3. Uploads PDF/Images -> POST /api/jobs (EXIF auto-rotation, PDF normalization, creates Razorpay order)
-  │  4. Completes UPI payment -> Razorpay sends POST /api/webhooks/razorpay
+  │  4. Completes UPI payment -> browser sends POST /api/jobs/:jobId/verify
   ▼
 Cloud Relay (cloud-relay/)
-  │  5. Verifies x-razorpay-signature (HMAC-SHA256), generates 6-digit OTP
+  │  5. Asks kiosk to verify signature and confirm capture, then generates 6-digit OTP
   │  6. Dispatches job over WebSocket (/ws); if kiosk is offline, job stays queued as unacknowledged
   ▼
 Tauri v2 Desktop Kiosk (desktop-kiosk/src-tauri/)
@@ -50,19 +50,27 @@ Kiosk UI & Print Engines (desktop-kiosk/src/ + printer.rs + macos_print.m)
 
 ## 2. Cloud Relay (`cloud-relay/`)
 
+### Payment routing and refunds
+
+Deploy both components together. Remove the previous payment environment variables and webhook subscription. On each kiosk, configure a Razorpay account with automatic capture and use **Test Keys**. Leave `DEV_MODE=false` for real checkout and Razorpay test accounts.
+
+The kiosk advertises `payments_ready` during registration and authentication. Live checkout requires a ready socket. The relay sends `create_order` and `verify_payment` requests and waits up to 12 seconds for a matching `payment_result`. Only the public key ID goes to Checkout. The kiosk checks the signature, order, INR amount and capture status. It polls recent orders to recover missing callbacks and sends `payment_captured` until dispatch succeeds.
+
+The kiosk stores the encrypted secret and payment state in SQLite. Unstarted sessions expire after 60 minutes by default. Cancelling a pending or failed paid job also queues a full refund. A print failure alone requires owner review. Retries use a persistent idempotency key and exponential backoff. The kiosk checks pending refunds by ID until Razorpay reports `processed`.
+
+The relay removes expired and refunded uploads and clears their OTPs. It stores confirmed receipts under `UPLOAD_DIR/.refunds` for 36 hours. Use persistent storage for that directory across deployments. Active jobs and the kiosk registry remain in memory. The status endpoint returns `pending_refund` or `refunded`, `amount_paise` and the confirmed `refund_id`. The kiosk replays confirmations until it receives `refund_ack`.
+
 ### Environment Variables (`cloud-relay/.env.example`)
 
 | Variable | Description | Default |
 |---|---|---|
 | `PORT` | HTTP & WebSocket server port | `3000` |
 | `PUBLIC_URL` | Base URL for `download_url` (auto-detected from `Host` if empty) | `""` |
-| `RAZORPAY_KEY_ID` | Razorpay Key ID (unset = Dev/Test fallback mode) | `""` |
-| `RAZORPAY_KEY_SECRET` | Razorpay Key Secret | `""` |
-| `RAZORPAY_WEBHOOK_SECRET` | HMAC-SHA256 secret for `POST /api/webhooks/razorpay` | `dev_webhook_secret` |
+| `DEV_MODE` | Enable simulated payments for development only | `false` |
 | `DEFAULT_BW_PRICE_PAISE` | Fallback B&W price per page in paise | `200` |
 | `DEFAULT_COLOR_PRICE_PAISE` | Fallback Color price per page in paise | `1000` |
 | `UPLOAD_DIR` | Temporary upload directory | `./uploads` |
-| `FILE_TTL_MS` | File retention TTL in milliseconds | `3600000` |
+| `FILE_TTL_MS` | Unpaid checkout lifetime in milliseconds | `3600000` |
 
 ### Orientation Fidelity & Document Pre-Flight (`src/pdf.ts` & `public/app.js`)
 
@@ -83,8 +91,8 @@ Kiosk UI & Print Engines (desktop-kiosk/src/ + printer.rs + macos_print.m)
 | `POST /api/jobs` | Accepts multipart `files`, `machine_id`, `copies`, `color` (plus `per_file_settings`); detects PDF page counts; calculates amount in paise; creates Razorpay order (or dev order). |
 | `GET /api/jobs/:jobId/status` | Polls job payment/print status; returns 6-digit `otp` once paid. |
 | `GET /api/jobs/:jobId/files/:fileId` | Downloads an uploaded file. Requires `Authorization: Bearer <auth_token>` (or `?token=<auth_token>`). |
-| `POST /api/webhooks/razorpay` | Verifies `x-razorpay-signature` for `payment.captured` / `order.paid`, generates 6-digit OTP, pushes `job_dispatch` via WebSocket. |
-| `POST /api/dev/jobs/:jobId/pay` | Simulates payment when `devMode` is active (disabled when Razorpay keys are set). |
+| `POST /api/jobs/:jobId/verify` | Forwards Checkout details to the kiosk for signature and capture verification. |
+| `POST /api/dev/jobs/:jobId/pay` | Simulates payment when `devMode` is active (requires explicit `DEV_MODE=true`). |
 
 ### WebSocket Protocol (`/ws`, `cloud-relay/src/ws.ts`)
 
@@ -99,16 +107,16 @@ When a kiosk connects to `/ws`, it establishes its identity using either a regis
 - **Authentication (`type: 'auth'`)**:
   Sent during standard reconnects when the kiosk has a persisted `auth_token`.
   - The relay verifies the token against its registry. If valid, it responds with `auth_ok` and flushes any pending unacknowledged jobs.
-  - If a kiosk reconnects with a blank or invalid token, the relay re-issues credentials under the preferred machine ID without dropping kiosk identity.
+  - Existing machine IDs require the saved token. A duplicate registration is rejected.
 - **Clearing Stale Auth Errors**:
   During reconnection attempts (in `RelayHandle::request_reconnect` and `set_status`), any previously recorded auth errors (`guard.2`) are explicitly cleared (`None`), ensuring UI badges immediately reflect the active retry state rather than remaining stuck on stale error notices.
 
 #### Offline Job Delivery & Acknowledgement Lifecycle
 
-To guarantee that jobs paid while the desktop app is closed, suspended, or offline are never lost:
+If the kiosk disconnects during checkout, it resumes polling pending orders on startup.
 
 1. **Unacknowledged Job Flush on Connect/Reconnect**:
-   When customer payment is confirmed via Razorpay webhook or dev pay while a kiosk is offline, the relay generates the 6-digit OTP and holds the job in memory. When the kiosk connects (via either `register` or `auth`), the relay immediately invokes `flushPendingJobs(machineId)`. This queries `getUnacknowledgedPaidJobs(machineId)` to retrieve all paid/dispatched jobs that have not yet been acknowledged (`job.acknowledged !== true`), dispatching them in chronological order.
+   The relay holds paid jobs in memory. When the kiosk connects (via either `register` or `auth`), the relay immediately invokes `flushPendingJobs(machineId)`. This queries `getUnacknowledgedPaidJobs(machineId)` to retrieve all paid/dispatched jobs that have not yet been acknowledged (`job.acknowledged !== true`), dispatching them in chronological order.
 2. **Kiosk Delivery Acknowledgement (`job_ack`)**:
    Once the desktop kiosk successfully downloads all job files to local disk and commits the job record to SQLite, it transmits a `job_ack` message over the WebSocket: `{ "type": "job_ack", "job_id": "..." }`.
 3. **Relay Acknowledgement State**:
@@ -119,7 +127,7 @@ To guarantee that jobs paid while the desktop app is closed, suspended, or offli
 - `auth`: `{ "type": "auth", "machine_id": string, "auth_token"?: string, "pricing": { "bwPerPagePaise", "colorPerPagePaise" }, "supportedPaperSizes"?: string[] }`
 - `pricing_update`: `{ "type": "pricing_update", "bwPerPagePaise": number, "colorPerPagePaise": number, "shopName"?: string }`
 - `job_ack`: `{ "type": "job_ack", "job_id": string }`
-- `job_status_update`: `{ "type": "job_status_update", "job_id": string, "status": "printing" | "printed" | "failed" | "cancelled", "error"?: string }`
+- `job_status_update`: `{ "type": "job_status_update", "job_id": string, "status": "printing" | "printed" | "failed" | "cancelled" | "expired" | "pending_refund" | "refunded", "error"?: string }`
 - `ping`: `{ "type": "ping" }`
 
 **Relay → Kiosk Messages:**
@@ -155,17 +163,18 @@ To guarantee that jobs paid while the desktop app is closed, suspended, or offli
 
 ### Modules
 
-- **`src/lib.rs`**: Initializes `tauri_plugin_updater`, `tauri_plugin_process`, and `tauri_plugin_dialog`. Sets up `SharedStorage` defaulting to `~/Documents/JetPrint KIOSK` (with auto-migration from legacy app data), background 48-hour expired job cleanup task, manages `AppState`, spawns `ws_client::spawn_relay_loop`, and registers all 24 Tauri commands.
+- **`src/lib.rs`**: Initializes `tauri_plugin_updater`, `tauri_plugin_process`, and `tauri_plugin_dialog`. Sets up `SharedStorage` defaulting to `~/Documents/JetPrint KIOSK` (with auto-migration from legacy app data), background expired job cleanup task, manages `AppState`, spawns `ws_client::spawn_relay_loop`, and registers the Tauri commands.
 - **`src/storage.rs`**: Dedicated kiosk storage and file lifecycle management:
   - Default directory `~/Documents/JetPrint KIOSK` (or OS Documents directory) housing `jetprint.db`, downloaded print files in `jobs/`, and rolling diagnostics in `logs/jetprint.log`.
   - Automatic migration from legacy system app data directories on upgrade.
-  - Background task running hourly to delete printed or cancelled job files older than 48 hours.
+  - Every five seconds, expire unstarted paid jobs at their individual deadlines. Legacy jobs retain the 48-hour cutoff.
   - Custom storage folder selection with live disk usage calculation.
 - **`src/logger.rs`**: Rotating application file logger writing to `logs/jetprint.log` with support for frontend retrieval and clearing.
 - **`src/db.rs`**: SQLite persistence (`rusqlite`, WAL mode).
-  - **`app_config`** (singleton row `id = 1`): `machine_id`, `relay_url`, `auth_token`, `password_hash`, `recovery_phrase_hash`, `bw_price_paise` (default `200`), `color_price_paise` (default `1000`), `default_printer`, `kiosk_mode` (`'self_service'` | `'owner'`), `rush_mode` (`0` | `1`), `setup_complete` (`0` | `1`).
+  - **`app_config`** (singleton row `id = 1`): `machine_id`, `relay_url`, `auth_token`, `password_hash`, `recovery_phrase_hash`, `bw_price_paise` (default `200`), `color_price_paise` (default `1000`), `default_printer`, `kiosk_mode` (`'self_service'` | `'owner'`), `rush_mode` (`0` | `1`), `setup_complete` (`0` | `1`), `razorpay_key_id`, `razorpay_key_secret_enc`, `session_timeout_minutes` (default 60).
   - **`configured_printers`**: `name` (PK), `nickname`, `pool` (`bw` | `color` | `large_format` | `default`), `capabilities` (JSON), `is_enabled` (0/1), `priority` (integer).
-  - **`print_jobs`**: `id` (PK), `otp` (indexed), `files_json`, `copies`, `color`, `status` (`pending` | `printing` | `printed` | `failed`), `created_at`, `printed_at`.
+  - **`print_jobs`**: `id` (PK), `otp` (indexed), `files_json`, `copies`, `color`, `status`, `created_at`, `printed_at`, payment and order IDs, amount in paise, session deadline, refund ID, error, idempotency key, retry schedule and acknowledgement state.
+- **`src/payments.rs`** encrypts secrets using AES-256-GCM with a random salt and host-derived key. It verifies captured payments and runs the SQLite-backed refund queue. The public QR code is independent of the encryption key. Protect the kiosk OS account because it can unlock the secret for unattended operation.
 - **`src/security.rs`**:
   - `generate_recovery_phrase()`: 12-word BIP39 mnemonic (`bip39` crate).
   - `normalize_phrase()` / `validate_phrase()`: Lowercases, trims whitespace, validates 12-word BIP39.
@@ -218,7 +227,8 @@ To guarantee that jobs paid while the desktop app is closed, suspended, or offli
 | `print_job_direct` | Print | `jobId: string, printerOverrides?: Record<string, string>` | `PrintResult` | Async direct print (`spawn_blocking`, 30s timeout) without OTP (used in Owner Queue & Rush Hour). |
 | `sync_active_jobs` | Sync | — | `number` | Synchronizes active unprinted jobs from Cloud Relay (`GET /api/machines/:machineId/active-jobs`) into local SQLite. |
 | `list_jobs` | Print | `limit?: number, date?: string` | `PrintJob[]` | Queries job history from local SQLite database. |
-| `cancel_job` | Print | `jobId: string` | `void` | Marks pending job as failed/cancelled. |
+| `cancel_job` | Print | `jobId: string` | `PrintJob` | Cancels a pending or failed job and queues a refund if paid. |
+| `test_razorpay_keys` | Settings | `keyId`, `keySecret` | `void` | Validates keys with a read-only request. |
 | `connect_relay` | Relay | `relayUrl?: string` | `KioskState` | Updates relay address and forces WebSocket reconnection. |
 | `is_fullscreen` | Window | — | `boolean` | Queries current window fullscreen state. |
 | `toggle_fullscreen` | Window | — | `boolean` | Toggles between windowed and fullscreen display. |
@@ -312,14 +322,7 @@ The `Sync version from git tag` step strips the leading `v`, validates `X.Y.Z`, 
 | **Root Directory** | `cloud-relay` |
 | **Build Command** | `npm install && npm run build` |
 | **Start Command** | `npm start` |
-| **Required Env Vars** | `PUBLIC_URL=https://<your-relay-domain>`, `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` |
-
-#### Razorpay Webhook Setup
-
-In **Razorpay Dashboard → Settings → Webhooks**, add:
-- **Webhook URL**: `https://<your-relay-domain>/api/webhooks/razorpay`
-- **Secret**: Same value as `RAZORPAY_WEBHOOK_SECRET` in your Cloud Relay env.
-- **Active Events**: `payment.captured` (and optionally `order.paid`).
+| **Required Env Vars** | `PUBLIC_URL=https://<your-relay-domain>`, `DEV_MODE=false` |
 
 ### Delivering & Onboarding a Shop Owner
 

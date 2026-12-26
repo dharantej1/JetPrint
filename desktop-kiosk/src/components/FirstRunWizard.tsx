@@ -1,3 +1,4 @@
+import { PaymentSettings, usePaymentSettings } from "./PaymentSettings";
 import React, { useEffect, useState } from "react";
 import {
   ShieldCheck,
@@ -33,7 +34,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
   initialState,
   onComplete,
 }) => {
-  const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
+  const [step, setStep] = useState<1 | 2 | 3 | 4 | 5>(1);
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [phrase, setPhrase] = useState("");
@@ -42,6 +43,8 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [latestState, setLatestState] = useState<KioskState>(initialState);
+
+  const payments = usePaymentSettings(latestState);
 
   // Step 3: Storage Folder
   const [storageFolder, setStorageFolder] = useState<string>(
@@ -272,7 +275,9 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
           nextState = connected;
         }
       }
-      onComplete(nextState);
+      setLatestState(nextState);
+      setActiveVk(null);
+      setStep(5);
     } catch (err) {
       setError(typeof err === "string" ? err : "Failed to save kiosk configuration.");
     } finally {
@@ -289,7 +294,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
         ? "Save 12-Word Recovery Phrase"
         : step === 3
           ? "Where Should JetPrint Store Files?"
-          : "Printer, Pricing & Cloud Relay";
+          : step === 4 ? "Printer, Pricing & Cloud Relay" : "Set Up Payments (optional)";
 
   return (
     <div
@@ -307,14 +312,15 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
               <ShieldCheck size={22} color="#818cf8" />
               <span>{stepTitle}</span>
             </div>
-            <span className="wizard-step-badge">Step {step} of 4</span>
+            <span className="wizard-step-badge">Step {step} of 5</span>
           </div>
 
-          <div className="wizard-progress wizard-progress-4" aria-hidden="true">
+          <div className="wizard-progress" style={{ gridTemplateColumns: "repeat(5, 1fr)" }} aria-hidden="true">
             <div className={`wizard-progress-seg ${step >= 1 ? "active" : ""}`} />
             <div className={`wizard-progress-seg ${step >= 2 ? "active" : ""}`} />
             <div className={`wizard-progress-seg ${step >= 3 ? "active" : ""}`} />
             <div className={`wizard-progress-seg ${step >= 4 ? "active" : ""}`} />
+            <div className={`wizard-progress-seg ${step >= 5 ? "active" : ""}`} />
           </div>
         </div>
 
@@ -733,7 +739,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                 className="btn-secondary"
                 style={{ flex: 1 }}
                 disabled={loading}
-                onClick={() => onComplete(latestState)}
+                onClick={() => { setActiveVk(null); setError(""); setStep(5); }}
               >
                 Skip for Now
               </button>
@@ -749,8 +755,35 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                     <span>Saving &amp; Connecting...</span>
                   </>
                 ) : (
-                  <span>Save &amp; Launch Kiosk</span>
+                  <span>Save &amp; Continue</span>
                 )}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {step === 5 && (
+          <form className="form-group" onSubmit={async e => {
+            e.preventDefault();
+            setLoading(true);
+            setError("");
+            try {
+              const updated = await updateSettings(payments.settings);
+              payments.setSecret("");
+              onComplete(updated);
+            } catch (err) {
+              setError(typeof err === "string" ? err : "Unable to save payment settings.");
+            } finally {
+              setLoading(false);
+            }
+          }}>
+            <PaymentSettings form={payments} saving={loading} />
+            {error && <p className="error-text">{error}</p>}
+            <div className="form-row">
+              <button type="button" className="btn-secondary" disabled={loading}
+                onClick={() => onComplete(latestState)}>Skip for Now</button>
+              <button type="submit" className="btn-primary" disabled={loading}>
+                Save &amp; Launch Kiosk
               </button>
             </div>
           </form>

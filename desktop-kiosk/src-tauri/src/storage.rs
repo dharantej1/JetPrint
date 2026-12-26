@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::Database;
 use crate::logger::AppLogger;
-use crate::models::{JobStatus, PrintJob};
+use crate::models::PrintJob;
 use crate::ws_client::RelayHandle;
 
 const STORAGE_CONFIG_FILE: &str = "storage_config.json";
@@ -271,7 +271,7 @@ pub fn delete_job_files(job: &PrintJob, jobs_dir: &Path) {
     }
 }
 
-/// Finds unprinted jobs older than 48 hours, deletes their files, and marks them `Cancelled`.
+/// Paid sessions have their own deadline. Keep the legacy cutoff for unpaid jobs.
 pub fn cleanup_expired_job_files(
     db: &Database,
     jobs_dir: &Path,
@@ -283,23 +283,15 @@ pub fn cleanup_expired_job_files(
     let mut cleaned = 0;
 
     for job in expired_jobs {
+        // Claim the job before deleting files. Printing or owner cancellation can race cleanup.
+        let Ok(status) = db.cancel_or_refund(&job.id, true) else { continue };
         delete_job_files(&job, jobs_dir);
-        db.update_job_status(&job.id, JobStatus::Cancelled)?;
         if let Some(r) = relay {
-            r.send_job_status(
-                &job.id,
-                "cancelled",
-                Some("Auto-cancelled after 48 hours without printing"),
-            );
+            r.send_job_status(&job.id, status.as_str(), None);
+            r.payment_wakeup.notify_one();
         }
         if let Some(log) = logger {
-            log.log(
-                "INFO",
-                &format!(
-                    "Auto-cancelled unused job {} after 48 hours and deleted its files",
-                    job.id
-                ),
-            );
+            log.log("INFO", &format!("Expired job {} ({})", job.id, status.as_str()));
         }
         cleaned += 1;
     }

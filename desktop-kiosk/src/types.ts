@@ -1,5 +1,5 @@
 export type KioskMode = "self_service" | "owner";
-export type JobStatus = "pending" | "printing" | "printed" | "failed" | "expired" | "cancelled";
+export type JobStatus = "pending" | "printing" | "printed" | "failed" | "expired" | "cancelled" | "pending_refund" | "refunded";
 export type RelayStatus = "connecting" | "connected" | "error" | "disconnected";
 
 export type PrinterPoolType = "bw" | "color" | "large_format" | "default";
@@ -25,6 +25,9 @@ export interface PrinterPoolConfig {
 }
 
 export interface KioskState {
+  razorpayKeyId: string | null;
+  hasRazorpaySecret: boolean;
+  sessionTimeoutMinutes: number;
   machineId: string;
   relayUrl: string;
   qrRelayUrl: string;
@@ -54,6 +57,9 @@ export interface CompleteFirstRunResult {
 }
 
 export interface UpdateSettingsInput {
+  razorpayKeyId?: string;
+  razorpayKeySecret?: string;
+  sessionTimeoutMinutes?: number;
   relayUrl?: string;
   bwPricePaise?: number;
   colorPricePaise?: number;

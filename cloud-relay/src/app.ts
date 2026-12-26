@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import cors from 'cors';
 import express, { type Express } from 'express';
 import { loadConfig, type RelayConfig } from './config.js';
-import { createApiRouter, type RawBodyRequest } from './routes/api.js';
+import { createApiRouter } from './routes/api.js';
 import { servicePages } from './service-pages.js';
 import { RelayStore } from './store.js';
 import { KioskWsHub } from './ws.js';
@@ -37,9 +37,6 @@ export function createRelayServer(
   app.use(
     express.json({
       limit: '2mb',
-      verify: (req, _res, buf) => {
-        (req as RawBodyRequest).rawBody = buf;
-      },
     })
   );
 
@@ -60,6 +57,7 @@ export function createRelayServer(
       res.json({
         machine_id: kiosk?.machineId ?? machineId,
         online: kiosk?.online ?? false,
+        payments_ready: wsHub.paymentsReady(machineId),
         pricing: kiosk?.pricing ?? store.defaultPricing(),
         dev_mode: config.devMode,
         supportedPaperSizes,
@@ -79,7 +77,8 @@ export function createRelayServer(
     res.redirect(`/upload${qs}`);
   });
 
-  const start = (): Promise<number> => {
+  const start = async (): Promise<number> => {
+    await store.loadReceipts();
     store.startCleanupLoop();
     return new Promise((resolve) => {
       httpServer.listen(config.port, () => {

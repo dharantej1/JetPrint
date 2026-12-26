@@ -19,7 +19,7 @@ pub fn hash_to_machine_id(raw_id: &str) -> String {
     format!("jp-{}", &hex_hash[..12])
 }
 
-fn resolve_raw_hardware_id() -> String {
+pub(crate) fn resolve_raw_hardware_id() -> String {
     // Tier 1a: Native OS hardware machine UID
     // Windows: HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Cryptography\MachineGuid
     // macOS: gethostuuid (IOPlatformUUID)

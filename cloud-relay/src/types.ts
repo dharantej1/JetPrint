@@ -75,7 +75,9 @@ export type JobStatus =
   | 'printed'
   | 'failed'
   | 'cancelled'
-  | 'expired';
+  | 'expired'
+  | 'pending_refund'
+  | 'refunded';
 
 export interface PrintJobRecord {
   jobId: string;
@@ -92,6 +94,9 @@ export interface PrintJobRecord {
   files: JobFileRecord[];
   createdAt: number;
   paidAt?: number;
+  expiresAt?: number;
+  retainUntil?: number;
+  refundId?: string;
   dispatchedAt?: number;
   acknowledged?: boolean;
   acknowledgedAt?: number;
@@ -101,10 +106,29 @@ export interface PrintJobRecord {
 // WebSocket Protocol Messages (Kiosk <-> Cloud Relay)
 // ============================================================================
 
+export type PaymentRequest =
+  | { type: 'create_order'; job_id: string; amount_paise: number; receipt: string;
+      notes: { job_id: string; machine_id: string }; checkout_expires_at: number }
+  | { type: 'verify_payment'; job_id: string; razorpay_order_id: string;
+      razorpay_payment_id: string; razorpay_signature: string };
+
+export interface PaymentResult {
+  type: 'payment_result';
+  request_id: string;
+  job_id: string;
+  error?: string;
+  order_id?: string;
+  key_id?: string;
+  expires_at?: number;
+}
+
 /** Kiosk -> Relay: Register a new kiosk (or authenticate an existing one) */
 export type KioskToRelayMessage =
+  | PaymentResult
+  | { type: 'payment_captured'; job_id: string; order_id: string; payment_id: string; expires_at: number }
   | {
       type: 'register';
+      payments_ready?: boolean;
       machine_id?: string;
       pricing?: Partial<PricingConfig>;
       supportedPaperSizes?: string[];
@@ -114,6 +138,7 @@ export type KioskToRelayMessage =
     }
   | {
       type: 'auth';
+      payments_ready?: boolean;
       machine_id: string;
       auth_token?: string;
       pricing?: Partial<PricingConfig>;
@@ -146,7 +171,9 @@ export type KioskToRelayMessage =
   | {
       type: 'job_status_update';
       job_id: string;
-      status: 'printing' | 'printed' | 'failed' | 'cancelled';
+      status: Exclude<JobStatus, 'pending_payment' | 'paid' | 'dispatched'>;
+      refund_id?: string;
+      amount_paise?: number;
       error?: string;
     }
   | {
@@ -155,6 +182,8 @@ export type KioskToRelayMessage =
 
 /** Relay -> Kiosk: Responses and dispatched print jobs */
 export type RelayToKioskMessage =
+  | (PaymentRequest & { request_id: string })
+  | { type: 'refund_ack'; job_id: string; refund_id: string }
   | {
       type: 'registered';
       machine_id: string;

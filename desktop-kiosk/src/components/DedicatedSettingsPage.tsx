@@ -1,3 +1,4 @@
+import { PaymentSettings, usePaymentSettings } from "./PaymentSettings";
 import React, { useEffect, useState } from "react";
 import {
   ArrowLeft,
@@ -7,6 +8,7 @@ import {
   LayoutGrid,
   List,
   DollarSign,
+  CreditCard,
   Sliders,
   Cloud,
   Cpu,
@@ -64,13 +66,16 @@ export interface DedicatedSettingsPageProps {
   onStateUpdated: (next: KioskState) => void;
 }
 
-type SettingsTab =
-  | "printers"
-  | "pricing"
-  | "mode"
-  | "relay"
-  | "system";
+const settingsTabs = [
+  { id: "printers", label: "Printers & Capabilities", icon: Printer },
+  { id: "pricing", label: "Pricing & Paper", icon: DollarSign },
+  { id: "razorpay", label: "Razorpay Configuration", icon: CreditCard },
+  { id: "mode", label: "Operating Mode", icon: Sliders },
+  { id: "relay", label: "Cloud Relay", icon: Cloud },
+  { id: "system", label: "System & Updates", icon: Cpu },
+] as const;
 
+type SettingsTab = (typeof settingsTabs)[number]["id"];
 
 const detectPrinterCapabilities = (name: string, driverName?: string): string[] => {
   const combined = `${name} ${driverName || ""}`.toLowerCase();
@@ -139,6 +144,8 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
     kioskState.defaultPrinter ?? ""
   );
 
+  const payments = usePaymentSettings(kioskState);
+
   // Pricing state
   const [bwRupees, setBwRupees] = useState<string>(
     (kioskState.bwPricePaise / 100).toFixed(2)
@@ -168,27 +175,60 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
   const [printerSearchQuery, setPrinterSearchQuery] = useState<string>("");
   const [printerDensity, setPrinterDensity] = useState<"comfortable" | "compact">("comfortable");
 
+  const isBwCap = (cap: string) => {
+    const normalized = cap.trim().toLowerCase();
+    return normalized === "b&w" || normalized === "bw";
+  };
+
+  const isColorCap = (cap: string) => {
+    const normalized = cap.trim().toLowerCase();
+    return normalized === "color" || normalized === "colour";
+  };
+
   const handleTogglePrintMode = (systemName: string, mode: "B&W" | "Color") => {
+    const target = configuredPrinters.find(
+      (p) => p.systemName === systemName || p.name === systemName
+    );
+    if (!target) return;
+
+    const targetHasBw = target.capabilities.some(isBwCap);
+    const targetHasColor = target.capabilities.some(isColorCap);
+    const targetHasMode = mode === "B&W" ? targetHasBw : targetHasColor;
+    const targetHasOther = mode === "B&W" ? targetHasColor : targetHasBw;
+
+    if (targetHasMode && !targetHasOther) {
+      setSaveErrorMessage(
+        "At least one print mode (B&W or Color) must remain enabled for each printer."
+      );
+      return;
+    }
+
+    setSaveErrorMessage("");
     setConfiguredPrinters((prev) =>
       prev.map((p) => {
         if (p.systemName === systemName || p.name === systemName) {
-          const hasMode = p.capabilities.some(
-            (c) => c.toLowerCase() === mode.toLowerCase()
-          );
+          const hasBw = p.capabilities.some(isBwCap);
+          const hasColor = p.capabilities.some(isColorCap);
+          const hasMode = mode === "B&W" ? hasBw : hasColor;
+          const hasOther = mode === "B&W" ? hasColor : hasBw;
           let nextCaps: string[];
           if (hasMode) {
-            const otherMode = mode === "B&W" ? "Color" : "B&W";
-            const hasOther = p.capabilities.some(
-              (c) => c.toLowerCase() === otherMode.toLowerCase()
-            );
             if (!hasOther) return p;
-            nextCaps = p.capabilities.filter(
-              (c) => c.toLowerCase() !== mode.toLowerCase()
+            nextCaps = p.capabilities.filter((c) =>
+              mode === "B&W" ? !isBwCap(c) : !isColorCap(c)
             );
           } else {
             nextCaps = [...p.capabilities, mode];
           }
-          return { ...p, capabilities: nextCaps };
+          const nextHasBw = nextCaps.some(isBwCap);
+          const nextHasColor = nextCaps.some(isColorCap);
+          const nextPool: PrinterPoolType =
+            nextHasBw && nextHasColor
+              ? "default"
+              : nextHasColor
+                ? "color"
+                : "bw";
+          return { ...p, capabilities: nextCaps, pool: nextPool };
         }
         return p;
       })
@@ -457,12 +497,11 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
 
     try {
       // 1. Save Configured Printers
-      await saveConfiguredPrinters(configuredPrinters).catch((err) => {
-        console.warn("Saving configured printers warning:", err);
-      });
+      await saveConfiguredPrinters(configuredPrinters);
 
       // 2. Update general settings
       let updated = await updateSettings({
+        ...payments.settings,
         defaultPrinter: defaultPrinterName || undefined,
         supportedPaperSizes,
         bwPricePaise: bwPaise,
@@ -474,6 +513,8 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
         rushHourAutoPrint: kioskMode === "owner" ? rushHourAutoPrint : false,
         supportsColor,
       });
+
+      payments.setSecret("");
 
       // 3. Storage folder update if changed
       const trimmedStorage = storageFolder.trim();
@@ -496,7 +537,11 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
       setTimeout(() => setSaveSuccessMessage(""), 4000);
     } catch (err) {
       setSaveErrorMessage(
-        typeof err === "string" ? err : "Failed to save configuration settings."
+        typeof err === "string"
+          ? err
+          : err instanceof Error
+            ? err.message
+            : "Failed to save configuration settings."
       );
     } finally {
       setSaving(false);
@@ -506,17 +551,17 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
   // Re-register machine
   const handleReRegisterMachine = async () => {
     const confirm = window.confirm(
-      "Re-register this machine? This will generate a new machine identity token."
+      "Re-register this machine? This will clear the stale token and re-register the machine."
     );
     if (!confirm) return;
     setReRegistering(true);
     try {
       const next = await resetMachineIdentity();
       onStateUpdated(next);
-      setSaveSuccessMessage("Machine identity re-registered successfully.");
+      setSaveSuccessMessage("Machine re-registered successfully.");
       setTimeout(() => {
         setSaveSuccessMessage((prev) =>
-          prev === "Machine identity re-registered successfully." ? "" : prev
+          prev === "Machine re-registered successfully." ? "" : prev
         );
       }, 4000);
     } catch (err) {
@@ -763,147 +808,43 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
         {/* Left Navigation Sidebar */}
         <nav
           style={{
-            width: 240,
+            width: 256,
+            overflowY: "auto",
             background: "rgba(15, 23, 42, 0.7)",
             borderRight: "1px solid var(--border-subtle)",
             display: "flex",
             flexDirection: "column",
             justifyContent: "space-between",
+            gap: 16,
             padding: "16px 12px",
             flexShrink: 0,
           }}
         >
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <button
-              type="button"
-              onClick={() => setActiveTab("printers")}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 12,
-                padding: "10px 14px",
-                borderRadius: "var(--radius-sm)",
-                fontSize: 14,
-                fontWeight: 600,
-                textAlign: "left",
-                color:
-                  activeTab === "printers"
-                    ? "#ffffff"
-                    : "var(--text-secondary)",
-                background:
-                  activeTab === "printers"
-                    ? "var(--accent-primary)"
-                    : "transparent",
-                transition: "all 0.15s ease",
-              }}
-            >
-              <Printer size={18} />
-              <span>Printers &amp; Capabilities</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveTab("pricing")}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 12,
-                padding: "10px 14px",
-                borderRadius: "var(--radius-sm)",
-                fontSize: 14,
-                fontWeight: 600,
-                textAlign: "left",
-                color:
-                  activeTab === "pricing"
-                    ? "#ffffff"
-                    : "var(--text-secondary)",
-                background:
-                  activeTab === "pricing"
-                    ? "var(--accent-primary)"
-                    : "transparent",
-                transition: "all 0.15s ease",
-              }}
-            >
-              <DollarSign size={18} />
-              <span>Pricing, Paper &amp; Color</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveTab("mode")}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 12,
-                padding: "10px 14px",
-                borderRadius: "var(--radius-sm)",
-                fontSize: 14,
-                fontWeight: 600,
-                textAlign: "left",
-                color:
-                  activeTab === "mode" ? "#ffffff" : "var(--text-secondary)",
-                background:
-                  activeTab === "mode"
-                    ? "var(--accent-primary)"
-                    : "transparent",
-                transition: "all 0.15s ease",
-              }}
-            >
-              <Sliders size={18} />
-              <span>Operating Mode</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveTab("relay")}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 12,
-                padding: "10px 14px",
-                borderRadius: "var(--radius-sm)",
-                fontSize: 14,
-                fontWeight: 600,
-                textAlign: "left",
-                color:
-                  activeTab === "relay" ? "#ffffff" : "var(--text-secondary)",
-                background:
-                  activeTab === "relay"
-                    ? "var(--accent-primary)"
-                    : "transparent",
-                transition: "all 0.15s ease",
-              }}
-            >
-              <Cloud size={18} />
-              <span>Cloud Relay</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveTab("system")}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 12,
-                padding: "10px 14px",
-                borderRadius: "var(--radius-sm)",
-                fontSize: 14,
-                fontWeight: 600,
-                textAlign: "left",
-                color:
-                  activeTab === "system"
-                    ? "#ffffff"
-                    : "var(--text-secondary)",
-                background:
-                  activeTab === "system"
-                    ? "var(--accent-primary)"
-                    : "transparent",
-                transition: "all 0.15s ease",
-              }}
-            >
-              <Cpu size={18} />
-              <span>System &amp; Updates</span>
-            </button>
+            {settingsTabs.map(({ id, label, icon: Icon }) => (
+              <button
+                key={id}
+                type="button"
+                aria-current={activeTab === id ? "page" : undefined}
+                onClick={() => setActiveTab(id)}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 12,
+                  padding: "10px 14px",
+                  borderRadius: "var(--radius-sm)",
+                  fontSize: 14,
+                  fontWeight: 600,
+                  textAlign: "left",
+                  color: activeTab === id ? "#ffffff" : "var(--text-secondary)",
+                  background: activeTab === id ? "var(--accent-primary)" : "transparent",
+                  transition: "all 0.15s ease",
+                }}
+              >
+                <Icon size={18} />
+                <span>{label}</span>
+              </button>
+            ))}
           </div>
 
           {/* Sidebar Status Info */}
@@ -1359,13 +1300,8 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
                       )?.isDefault;
                       const testStatus = testPrintStatus[printerKey];
 
-                      const isBwSelected = printer.capabilities.some(
-                        (c) =>
-                          c.toLowerCase() === "b&w" || c.toLowerCase() === "bw"
-                      );
-                      const isColorSelected = printer.capabilities.some(
-                        (c) => c.toLowerCase() === "color"
-                      );
+                      const isBwSelected = printer.capabilities.some(isBwCap);
+                      const isColorSelected = printer.capabilities.some(isColorCap);
 
                       return (
                         <div
@@ -1479,7 +1415,11 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
                                 onClick={() =>
                                   handleTogglePrintMode(printerKey, "B&W")
                                 }
-                                title="Toggle B&W"
+                                title={
+                                  isBwSelected && !isColorSelected
+                                    ? "At least one print mode must remain enabled"
+                                    : "Toggle B&W"
+                                }
                               >
                                 {isBwSelected && <Check size={10} />}
                                 <span>B&amp;W</span>
@@ -1494,7 +1434,11 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
                                 onClick={() =>
                                   handleTogglePrintMode(printerKey, "Color")
                                 }
-                                title="Toggle Color"
+                                title={
+                                  isColorSelected && !isBwSelected
+                                    ? "At least one print mode must remain enabled"
+                                    : "Toggle Color"
+                                }
                               >
                                 {isColorSelected && <Check size={10} />}
                                 <span>Color</span>
@@ -1591,13 +1535,8 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
                       )?.isDefault;
                       const testStatus = testPrintStatus[printerKey];
 
-                      const isBwSelected = printer.capabilities.some(
-                        (c) =>
-                          c.toLowerCase() === "b&w" || c.toLowerCase() === "bw"
-                      );
-                      const isColorSelected = printer.capabilities.some(
-                        (c) => c.toLowerCase() === "color"
-                      );
+                      const isBwSelected = printer.capabilities.some(isBwCap);
+                      const isColorSelected = printer.capabilities.some(isColorCap);
 
                       return (
                         <div
@@ -1774,6 +1713,11 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
                                   onClick={() =>
                                     handleTogglePrintMode(printerKey, "B&W")
                                   }
+                                  title={
+                                    isBwSelected && !isColorSelected
+                                      ? "At least one print mode must remain enabled"
+                                      : "Toggle B&W"
+                                  }
                                 >
                                   <div className="bento-pill-check">
                                     {isBwSelected && <Check size={12} />}
@@ -1791,6 +1735,11 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
                                   }`}
                                   onClick={() =>
                                     handleTogglePrintMode(printerKey, "Color")
+                                  }
+                                  title={
+                                    isColorSelected && !isBwSelected
+                                      ? "At least one print mode must remain enabled"
+                                      : "Toggle Color"
                                   }
                                 >
                                   <div className="bento-pill-check">
@@ -1858,7 +1807,7 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
                   }}
                 >
                   <DollarSign size={22} color="#818cf8" />
-                  <span>Pricing, Paper &amp; Color</span>
+                  <span>Pricing &amp; Paper</span>
                 </h2>
                 <p
                   style={{
@@ -2178,7 +2127,18 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
             </div>
           )}
 
-          {/* TAB 3: OPERATING MODE */}
+          {/* TAB 3: RAZORPAY CONFIGURATION */}
+          {activeTab === "razorpay" && (
+            <section style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+              <h2 style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 20, margin: 0 }}>
+                <CreditCard size={22} color="#818cf8" />
+                Razorpay Configuration
+              </h2>
+              <PaymentSettings form={payments} saving={saving} layout="columns" />
+            </section>
+          )}
+
+          {/* TAB 4: OPERATING MODE */}
           {activeTab === "mode" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
               <div>
@@ -2432,7 +2392,7 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
             </div>
           )}
 
-          {/* TAB 4: CLOUD RELAY */}
+          {/* TAB 5: CLOUD RELAY */}
           {activeTab === "relay" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
               <div>
@@ -2683,7 +2643,7 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
             </div>
           )}
 
-          {/* TAB 5: SYSTEM & UPDATES */}
+          {/* TAB 6: SYSTEM & UPDATES */}
           {activeTab === "system" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
               <div>

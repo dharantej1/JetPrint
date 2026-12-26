@@ -1,5 +1,6 @@
 (() => {
   const STORAGE_KEY = 'jetprint_active_jobs';
+  const CHECKOUT_KEY = 'jetprint_checkout_recovery';
   const params = new URLSearchParams(window.location.search);
   let machineId = (params.get('machine_id') || '').trim();
 
@@ -42,9 +43,9 @@
     activeIndex: 0,
     moreExpanded: false,
     currentJob: null,
+    checkoutBlocked: true,
     activeOtps: [], // [{ jobId, otp, machineId, status, error, createdAt }]
     otpPollTimer: null,
-    razorpayPollTimer: null,
     modalPage: 1,
   };
 
@@ -249,33 +250,55 @@
 
   const OTP_MAX_AGE_MS = 48 * 60 * 60 * 1000;
 
-  function loadStoredOtps() {
+  function hasPaymentRecord(entry) {
+    return Boolean(entry.otp) || ['pending_refund', 'refunded'].includes(entry.status);
+  }
+
+  function readEntries(key) {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) return [];
-      const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return [];
-      const cutoff = Date.now() - OTP_MAX_AGE_MS;
-      const fresh = parsed.filter(
-        (entry) =>
-          entry &&
-          typeof entry.createdAt === 'number' &&
-          entry.createdAt >= cutoff
-      );
-      if (fresh.length !== parsed.length) {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(fresh));
-      }
-      return fresh;
+      const storage = key === CHECKOUT_KEY ? sessionStorage : localStorage;
+      const parsed = JSON.parse(storage.getItem(key) || '[]');
+      return Array.isArray(parsed) ? parsed : [];
     } catch {
       return [];
     }
   }
 
+  function loadStoredOtps() {
+    const cutoff = Date.now() - OTP_MAX_AGE_MS;
+    const fresh = new Map();
+    for (const entry of [...readEntries(STORAGE_KEY), ...readEntries(CHECKOUT_KEY)]) {
+      if (!entry?.jobId || typeof entry.createdAt !== 'number' || fresh.has(entry.jobId)) continue;
+      const { jobId, machineId, otp, status, createdAt } = entry;
+      if (createdAt >= cutoff) {
+        if (hasPaymentRecord(entry)) {
+          fresh.set(jobId, entry);
+        } else if (status === 'pending_payment' || status === 'unavailable') {
+          // Migrate old unpaid cards without restoring their document details.
+          fresh.set(jobId, { jobId, machineId, createdAt, status: 'pending_payment' });
+        }
+      } else if (status === 'printed' && otp) {
+        fresh.set(jobId, { jobId, machineId, otp, status, createdAt });
+      }
+    }
+    return Array.from(fresh.values());
+  }
+
   function saveStoredOtps() {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state.activeOtps));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state.activeOtps.filter(hasPaymentRecord)));
     } catch {
       // ignore quota errors
+    }
+    // Recover a missed checkout callback on refresh, only in this tab.
+    const pending = state.activeOtps
+      .filter(entry => !hasPaymentRecord(entry) && entry.status === 'pending_payment')
+      .map(({ jobId, machineId, createdAt, status }) => ({ jobId, machineId, createdAt, status }));
+    try {
+      if (pending.length) sessionStorage.setItem(CHECKOUT_KEY, JSON.stringify(pending));
+      else sessionStorage.removeItem(CHECKOUT_KEY);
+    } catch {
+      // Polling still works in memory if browser storage is unavailable.
     }
   }
 
@@ -286,11 +309,14 @@
         jobId,
         otp,
         machineId: targetMachineId,
-        status: 'dispatched',
+        status: otp ? 'dispatched' : 'pending_payment',
         error: null,
         files,
         createdAt: Date.now(),
       });
+      saveStoredOtps();
+    } else if (otp && !existing.otp && existing.status === 'pending_payment') {
+      Object.assign(existing, { otp, files, status: 'dispatched' });
       saveStoredOtps();
     }
     renderActiveOtps();
@@ -299,6 +325,14 @@
 
   function statusLabel(status) {
     switch (status) {
+      case 'expired':
+        return 'Session expired';
+      case 'pending_refund':
+        return 'Refund pending';
+      case 'refunded':
+        return 'Refunded';
+      case 'unavailable':
+        return 'Status unavailable';
       case 'paid':
         return 'Payment confirmed';
       case 'dispatched':
@@ -318,7 +352,7 @@
 
   function renderActiveOtps() {
     const visibleOtps = machineId
-      ? state.activeOtps.filter((entry) => entry.machineId === machineId)
+      ? state.activeOtps.filter(entry => entry.machineId === machineId && hasPaymentRecord(entry))
       : [];
 
     if (visibleOtps.length === 0) {
@@ -340,7 +374,7 @@
           : '';
       card.className = `card otp-card${cardMod}`;
       const badgeClass =
-        entry.status === 'printed'
+        entry.status === 'printed' || entry.status === 'refunded'
           ? 'printed'
           : entry.status === 'failed'
           ? 'failed'
@@ -371,11 +405,21 @@
             </ul>`
           : '';
 
+      const active = ['paid', 'dispatched', 'failed'].includes(entry.status);
+      const created = new Date(entry.createdAt).toLocaleString(undefined, {
+        dateStyle: 'medium', timeStyle: 'short',
+      });
+      const refund = ['pending_refund', 'refunded'].includes(entry.status);
       card.innerHTML = `
-        <span class="otp-status-badge ${badgeClass}">${escapeHtml(statusLabel(entry.status))}</span>
-        <h2>Active Print OTP</h2>
-        <p class="muted">For self-service printing, enter this code at kiosk <strong>${escapeHtml(entry.machineId)}</strong></p>
-        <div class="otp-display">${escapeHtml(entry.otp)}</div>
+        <span class="otp-status-badge ${badgeClass}" role="status">${escapeHtml(statusLabel(entry.status))}</span>
+        ${entry.otp ? `<h2>${active ? 'Active Print OTP' : 'Print OTP'}</h2>
+          <p class="muted">${active
+            ? `Enter this code at kiosk <strong>${escapeHtml(entry.machineId)}</strong>`
+            : `For reference only · ${escapeHtml(created)}`}</p>
+          <div class="otp-display">${escapeHtml(entry.otp)}</div>` : ''}
+        ${refund ? `<h2>${formatInr(entry.amountPaise)}</h2>
+          <p class="muted">${entry.refundId ? 'Refund ID ' + escapeHtml(entry.refundId) :
+            'Waiting for Razorpay to confirm your refund.'}</p>` : ''}
         ${docsHtml}
         ${entry.error ? `<p class="muted" style="color:var(--error)">${escapeHtml(entry.error)}</p>` : ''}
         <p class="muted" style="font-size:0.75rem">Job: ${escapeHtml(entry.jobId)}</p>
@@ -390,15 +434,15 @@
     });
   }
 
+  function needsStatus(entry) {
+    return entry.machineId === machineId && Date.now() - entry.createdAt < OTP_MAX_AGE_MS &&
+      (hasPaymentRecord(entry) || entry.status === 'pending_payment') &&
+      !['printed', 'cancelled', 'refunded'].includes(entry.status);
+  }
+
   async function pollActiveOtps() {
     const pending = machineId
-      ? state.activeOtps.filter(
-          (x) =>
-            x.machineId === machineId &&
-            x.status !== 'printed' &&
-            x.status !== 'failed' &&
-            x.status !== 'cancelled'
-        )
+      ? state.activeOtps.filter(needsStatus)
       : [];
     if (pending.length === 0) {
       if (state.otpPollTimer) {
@@ -410,23 +454,48 @@
 
     let changed = false;
     for (const entry of pending) {
+      if (entry.retryAfter > Date.now()) continue;
       try {
         const res = await fetch(`/api/jobs/${encodeURIComponent(entry.jobId)}/status`);
         if (res.status === 404) {
-          entry.status = 'failed';
-          entry.error = 'Job expired on server';
+          // An offline kiosk can publish a refund after the relay restarts.
+          entry.retryAfter = Date.now() + 60_000;
+          if (!hasPaymentRecord(entry)) continue;
+          entry.error = 'Status unavailable. Checking again shortly.';
           changed = true;
           continue;
         }
         if (!res.ok) continue;
         const data = await readJsonResponse(res, 'Relay unavailable');
-        if (data.status !== entry.status || data.error !== entry.error) {
+        if (data.status === 'pending_payment') {
+          if (state.currentJob?.job_id !== entry.jobId) entry.retryAfter = Date.now() + 30_000;
+          continue;
+        }
+        if (data.otp && entry.status === 'pending_payment' && state.currentJob?.job_id === entry.jobId) {
+          onPaymentConfirmed(entry.jobId, data.otp);
+        }
+        // The relay can revoke a release code while the customer keeps the reference.
+        const otp = data.otp || entry.otp;
+        if (data.status !== entry.status || (data.error || null) !== entry.error ||
+            data.refund_id !== entry.refundId || otp !== entry.otp) {
+          entry.otp = otp;
+          entry.refundId = data.refund_id;
+          entry.amountPaise = data.amount_paise;
+          if (data.status === 'refunded') entry.createdAt = Date.now();
+          if (['expired', 'pending_refund', 'refunded', 'cancelled'].includes(data.status)) {
+            entry.files = [];
+            if (state.currentJob?.job_id === entry.jobId) {
+              state.currentJob = null;
+              els.paymentSection.hidden = true;
+              renderWorkspace();
+            }
+          }
           entry.status = data.status;
           entry.error = data.error || null;
           changed = true;
         }
         if (
-          Array.isArray(data.files) &&
+          data.otp && Array.isArray(data.files) &&
           data.files.length > 0 &&
           (!Array.isArray(entry.files) || entry.files.length === 0)
         ) {
@@ -457,13 +526,7 @@
 
   function ensureOtpPolling() {
     const hasPending = machineId
-      ? state.activeOtps.some(
-          (x) =>
-            x.machineId === machineId &&
-            x.status !== 'printed' &&
-            x.status !== 'failed' &&
-            x.status !== 'cancelled'
-        )
+      ? state.activeOtps.some(needsStatus)
       : false;
     if (hasPending && !state.otpPollTimer) {
       state.otpPollTimer = setInterval(() => {
@@ -760,7 +823,7 @@
     }
     els.totalPagesLabel.textContent = String(grandPages);
     els.totalCostLabel.textContent = formatInr(grandPaise);
-    els.payBtn.disabled = Boolean(editingRangeFor);
+    els.payBtn.disabled = state.checkoutBlocked || Boolean(editingRangeFor);
     els.payBtn.textContent = `Proceed To Pay`;
   }
 
@@ -832,10 +895,18 @@
   let connectedLookup = false;
   let refreshPending = false;
 
-  function displayConnection(online) {
+  function displayConnection({ online, payments_ready, dev_mode }) {
+    const blocked = !dev_mode && (!online || !payments_ready);
+    if (blocked !== state.checkoutBlocked) {
+      state.checkoutBlocked = blocked;
+      els.payBtn.disabled = blocked || Boolean(editingRangeFor);
+    }
     els.kioskStatus.textContent = online ? 'Online' : 'Offline';
     els.kioskStatus.className = online ? 'status-pill online' : 'status-pill offline';
-    els.kioskOfflineBanner.hidden = online;
+    els.kioskOfflineBanner.hidden = !blocked;
+    els.kioskOfflineBanner.textContent = online
+      ? 'Payments are not configured. Please contact the kiosk owner.'
+      : 'This kiosk is offline. Wait for it to reconnect before paying.';
   }
 
   function fetchMachineInfo() {
@@ -849,7 +920,7 @@
     try {
       const response = await fetchMachineInfo();
       const data = await readJsonResponse(response, 'Status unavailable');
-      if (version === lookupVersion) displayConnection(data.online);
+      if (version === lookupVersion) displayConnection(data);
     } catch {
       if (version === lookupVersion) {
         els.kioskStatus.textContent = 'Status unavailable';
@@ -939,7 +1010,7 @@
         els.btnColor.hidden = !state.supportsColor;
       }
 
-      displayConnection(data.online);
+      displayConnection(data);
       connectedLookup = true;
       renderWorkspace();
     } catch {
@@ -990,10 +1061,6 @@
         },
       },
       handler: async (response) => {
-        if (state.razorpayPollTimer) {
-          clearInterval(state.razorpayPollTimer);
-          state.razorpayPollTimer = null;
-        }
         try {
           const res = await fetch(
             `/api/jobs/${encodeURIComponent(job.job_id)}/verify`,
@@ -1018,36 +1085,15 @@
         } catch {
           showError('Payment received; confirming with server…');
         }
-        startRazorpayPolling(job.job_id);
+        ensureOtpPolling();
       },
     };
     const rzp = new window.Razorpay(options);
     rzp.open();
   }
 
-  function startRazorpayPolling(jobId) {
-    if (state.razorpayPollTimer) clearInterval(state.razorpayPollTimer);
-    state.razorpayPollTimer = setInterval(async () => {
-      try {
-        const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/status`);
-        if (!res.ok) return;
-        const data = await readJsonResponse(res, 'Relay unavailable');
-        if (data.otp) {
-          clearInterval(state.razorpayPollTimer);
-          state.razorpayPollTimer = null;
-          onPaymentConfirmed(jobId, data.otp);
-        }
-      } catch {
-        // ignore
-      }
-    }, 1500);
-  }
-
   function onPaymentConfirmed(jobId, otp) {
-    if (state.razorpayPollTimer) {
-      clearInterval(state.razorpayPollTimer);
-      state.razorpayPollTimer = null;
-    }
+    if (state.currentJob?.job_id !== jobId) return;
     showError('');
     const files = state.docs.map((d) => ({
       filename: d.file?.name || 'Document',
@@ -1416,20 +1462,24 @@
       state.currentJob = data;
       els.workspaceSection.hidden = true;
       els.stickyFooter.hidden = true;
+      els.topUploadBtn.hidden = true;
       els.paymentSection.hidden = false;
-      els.paymentSummary.textContent = `${data.files.length} document(s) • ${data.total_pages} billable page(s) • Total ${formatInr(data.amount_paise)}`;
 
       if (data.dev_mode) {
+        els.paymentSummary.textContent = `${data.files.length} document(s) • ${data.total_pages} billable page(s) • Total ${formatInr(data.amount_paise)}`;
         els.devPayBox.hidden = false;
         els.razorpayWaitingBox.hidden = true;
       } else {
         els.devPayBox.hidden = true;
         els.razorpayWaitingBox.hidden = false;
         await loadRazorpayScript();
+        if (state.currentJob !== data) return;
+        addActiveOtp(data.job_id, null, machineId);
         openRazorpayCheckout(data);
-        startRazorpayPolling(data.job_id);
       }
     } catch (err) {
+      state.currentJob = null;
+      els.paymentSection.hidden = true;
       showError(err instanceof Error ? err.message : 'Upload failed');
       renderWorkspace();
     }
@@ -1460,10 +1510,7 @@
   });
 
   els.cancelPayBtn.addEventListener('click', () => {
-    if (state.razorpayPollTimer) {
-      clearInterval(state.razorpayPollTimer);
-      state.razorpayPollTimer = null;
-    }
+    state.currentJob = null;
     els.paymentSection.hidden = true;
     renderWorkspace();
   });
@@ -1475,6 +1522,7 @@
   // Init
   updateServiceLinks();
   state.activeOtps = loadStoredOtps();
+  saveStoredOtps();
   renderActiveOtps();
   ensureOtpPolling();
   void pollActiveOtps();

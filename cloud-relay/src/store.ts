@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { RefundReceipts, validReceipt } from './receipts.js';
 import type { RelayConfig } from './config.js';
 import type {
+  JobStatus,
   KioskRecord,
   PricingConfig,
   PrintJobRecord,
@@ -16,13 +18,41 @@ export class RelayStore {
   private pendingDispatch = new Map<string, string[]>();
   private cleanupTimer?: NodeJS.Timeout;
 
-  constructor(private readonly config: RelayConfig) {}
+  readonly receipts: RefundReceipts;
+  private pendingDeletes = new Set<string>();
+
+  constructor(private readonly config: RelayConfig) {
+    this.receipts = new RefundReceipts(config.uploadDir);
+  }
+
+  private receiptJob(jobId: string, machineId: string, amountPaise: number): PrintJobRecord {
+    return { jobId, machineId, amountPaise, status: 'expired', files: [], orderId: '',
+      createdAt: Date.now(), totalPages: 0, pricingSnapshot: this.defaultPricing(),
+      printSettings: { copies: 0, color: false } };
+  }
+
+  async loadReceipts(): Promise<void> {
+    for (const receipt of await this.receipts.load()) {
+      this.jobs.set(receipt.jobId, {
+        ...this.receiptJob(receipt.jobId, receipt.machineId, receipt.amountPaise),
+        ...receipt, status: 'refunded',
+      });
+    }
+  }
+
+  recoverRefund(machineId: string, jobId: string, amount: number): PrintJobRecord | undefined {
+    const kiosk = this.kiosks.get(machineId);
+    if (!kiosk || !validReceipt(kiosk, jobId, amount)) return undefined;
+    const job = this.receiptJob(jobId, machineId, amount);
+    this.jobs.set(jobId, job);
+    return job;
+  }
 
   startCleanupLoop(): void {
     if (this.cleanupTimer) return;
-    const intervalMs = Math.min(this.config.fileTtlMs, 5 * 60 * 1000);
+    const intervalMs = Math.min(this.config.fileTtlMs, 5_000);
     this.cleanupTimer = setInterval(() => {
-      void this.cleanupExpiredJobs();
+      void this.cleanupExpiredJobs().catch(console.error);
     }, intervalMs);
     this.cleanupTimer.unref();
   }
@@ -158,21 +188,6 @@ export class RelayStore {
     }
 
     if (!authToken || existing.authToken !== authToken) {
-      if (!authToken) {
-        existing.authToken = `tok_${crypto.randomBytes(24).toString('hex')}`;
-        existing.online = true;
-        existing.lastSeenAt = Date.now();
-        if (pricingPatch) {
-          existing.pricing = this.mergePricing(existing.pricing, pricingPatch);
-        }
-        if (supportedPaperSizes) {
-          existing.supportedPaperSizes = this.normalizePaperSizes(supportedPaperSizes);
-        }
-        if (resolvedSupportsColor !== undefined) {
-          existing.supportsColor = resolvedSupportsColor;
-        }
-        return { ok: true, kiosk: existing, newlyRegistered: true };
-      }
       return { ok: false, reason: 'Invalid auth_token for machine_id' };
     }
 
@@ -282,13 +297,17 @@ export class RelayStore {
   getJobByOtp(otp: string): PrintJobRecord | undefined {
     const clean = otp.trim();
     if (!clean) return undefined;
+    const now = Date.now();
+    const canRelease = (job: PrintJobRecord) =>
+      job.otp === clean && ['paid', 'dispatched', 'failed'].includes(job.status) &&
+      (!job.expiresAt || job.expiresAt > now);
     const jobId = this.otpToJob.get(clean);
     if (jobId) {
       const job = this.jobs.get(jobId);
-      if (job && job.otp === clean) return job;
+      if (job && canRelease(job)) return job;
     }
     for (const job of this.jobs.values()) {
-      if (job.otp === clean) {
+      if (canRelease(job)) {
         this.otpToJob.set(clean, job.jobId);
         return job;
       }
@@ -299,16 +318,19 @@ export class RelayStore {
   markJobPaidAndGenerateOtp(
     jobIdOrOrderId: string,
     paymentId?: string,
-    customOtp?: string
+    customOtp?: string,
+    expiresAt?: number
   ): { job: PrintJobRecord; newlyPaid: boolean } | undefined {
     const job =
       this.jobs.get(jobIdOrOrderId) ?? this.getJobByOrderId(jobIdOrOrderId);
     if (!job) return undefined;
 
+    if (job.retainUntil || (expiresAt !== undefined && expiresAt <= Date.now())) return undefined;
     if (job.paidAt !== undefined || job.otp) {
       return { job, newlyPaid: false };
     }
 
+    if (job.createdAt + this.config.fileTtlMs <= Date.now()) return undefined;
     job.otp =
       customOtp && customOtp.trim()
         ? customOtp.trim()
@@ -316,6 +338,7 @@ export class RelayStore {
     this.otpToJob.set(job.otp, job.jobId);
     job.status = 'paid';
     job.paidAt = Date.now();
+    job.expiresAt = expiresAt ?? job.paidAt + this.config.fileTtlMs;
     if (paymentId) {
       job.paymentId = paymentId;
     }
@@ -338,15 +361,23 @@ export class RelayStore {
     return job;
   }
 
-  updateJobStatus(
+  async updateJobStatus(
     jobId: string,
-    status: 'printing' | 'printed' | 'failed' | 'cancelled',
-    error?: string
-  ): PrintJobRecord | undefined {
+    status: JobStatus,
+    error?: string,
+    refundId?: string
+  ): Promise<PrintJobRecord | undefined> {
     const job = this.jobs.get(jobId);
     if (!job) return undefined;
+    if (job.status === 'refunded' || job.status === 'printed' ||
+        (job.status === 'pending_refund' && status !== 'refunded') ||
+        (job.retainUntil && !['pending_refund', 'refunded', 'printed', 'failed'].includes(status))) return job;
     job.status = status;
     job.statusError = error;
+    job.refundId = refundId;
+    if (['pending_refund', 'refunded', 'expired', 'cancelled'].includes(status)) {
+      await this.removeUpload(job, Date.now());
+    }
     return job;
   }
 
@@ -365,7 +396,7 @@ export class RelayStore {
     const result: PrintJobRecord[] = [];
     for (const job of this.jobs.values()) {
       if (job.machineId !== machineId) continue;
-      if (!job.otp) continue;
+      if (!job.otp || (job.expiresAt && job.expiresAt <= Date.now())) continue;
       // Only jobs that are paid or dispatched (not printed, failed, or cancelled)
       if (job.status !== 'paid' && job.status !== 'dispatched') continue;
       // Do not re-dispatch jobs that have already been acknowledged
@@ -403,7 +434,7 @@ export class RelayStore {
     const active: PrintJobRecord[] = [];
     for (const job of this.jobs.values()) {
       if (job.machineId !== machineId) continue;
-      if (!job.otp) continue;
+      if (!job.otp || (job.expiresAt && job.expiresAt <= Date.now())) continue;
       if (
         job.status === 'printed' ||
         job.status === 'cancelled' ||
@@ -417,19 +448,44 @@ export class RelayStore {
     return active.sort((a, b) => a.createdAt - b.createdAt);
   }
 
+  private async removeUpload(job: PrintJobRecord, now: number): Promise<void> {
+    job.retainUntil = now + 36 * 60 * 60 * 1000;
+    this.orderToJob.delete(job.orderId);
+    if (job.otp && this.otpToJob.get(job.otp) === job.jobId) this.otpToJob.delete(job.otp);
+    // The customer can still verify a completed job after its PDF is gone.
+    if (job.status !== 'printed' && job.status !== 'printing') job.otp = undefined;
+    job.files = [];
+    job.paymentId = undefined;
+    const pending = this.pendingDispatch.get(job.machineId);
+    if (pending) this.pendingDispatch.set(job.machineId, pending.filter(id => id !== job.jobId));
+    await this.deleteFiles(job.jobId);
+  }
+
+  private async deleteFiles(jobId: string): Promise<void> {
+    try {
+      await fs.rm(path.join(this.config.uploadDir, jobId), { recursive: true, force: true });
+      this.pendingDeletes.delete(jobId);
+    } catch (err) {
+      this.pendingDeletes.add(jobId);
+      console.error('Failed to delete upload, retrying', err);
+    }
+  }
+
   async cleanupExpiredJobs(now = Date.now()): Promise<number> {
     let cleaned = 0;
+    for (const id of this.pendingDeletes) await this.deleteFiles(id);
     for (const [jobId, job] of this.jobs.entries()) {
-      if (now - job.createdAt > this.config.fileTtlMs) {
-        this.jobs.delete(jobId);
-        this.orderToJob.delete(job.orderId);
-        if (job.otp) {
-          this.otpToJob.delete(job.otp);
+      if (job.retainUntil) {
+        if (job.retainUntil <= now) {
+          if (job.status === 'refunded') await this.receipts.remove(jobId);
+          this.jobs.delete(jobId);
         }
-        const jobDir = path.join(this.config.uploadDir, jobId);
-        await fs.rm(jobDir, { recursive: true, force: true }).catch(() => {});
-        cleaned++;
+        continue;
       }
+      if (now < (job.expiresAt ?? job.createdAt + this.config.fileTtlMs)) continue;
+      if (['pending_payment', 'paid', 'dispatched'].includes(job.status)) job.status = 'expired';
+      await this.removeUpload(job, now);
+      cleaned++;
     }
     return cleaned;
   }

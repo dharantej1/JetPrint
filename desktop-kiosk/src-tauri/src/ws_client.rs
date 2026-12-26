@@ -23,6 +23,7 @@ pub const EVENT_RELAY_STATUS: &str = "relay-status";
 #[derive(Clone)]
 pub struct RelayHandle {
     pub connected: Arc<AtomicBool>,
+    pub payment_wakeup: Arc<Notify>,
     pub reconnect_notify: Arc<Notify>,
     status: Arc<std::sync::Mutex<(RelayConnectionStatus, Option<String>, Option<String>)>>,
     outgoing_tx: mpsc::UnboundedSender<String>,
@@ -34,6 +35,7 @@ impl RelayHandle {
         let (outgoing_tx, outgoing_rx) = mpsc::unbounded_channel();
         Self {
             connected: Arc::new(AtomicBool::new(false)),
+            payment_wakeup: Arc::new(Notify::new()),
             reconnect_notify: Arc::new(Notify::new()),
             status: Arc::new(std::sync::Mutex::new((
                 RelayConnectionStatus::Connecting,
@@ -43,6 +45,10 @@ impl RelayHandle {
             outgoing_tx,
             outgoing_rx: Arc::new(Mutex::new(Some(outgoing_rx))),
         }
+    }
+
+    pub fn send_payment(&self, message: serde_json::Value) {
+        let _ = self.outgoing_tx.send(message.to_string());
     }
 
     pub fn is_connected(&self) -> bool {
@@ -116,6 +122,7 @@ struct PricingPayload {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum OutgoingWsMessage {
     Register {
+        payments_ready: bool,
         machine_id: String,
         pricing: PricingPayload,
         supported_paper_sizes: Vec<String>,
@@ -125,6 +132,7 @@ enum OutgoingWsMessage {
         supports_color: bool,
     },
     Auth {
+        payments_ready: bool,
         machine_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         auth_token: Option<String>,
@@ -172,6 +180,7 @@ enum IncomingWsMessage {
         machine_id: String,
         auth_token: String,
     },
+    RefundAck { job_id: String, refund_id: String },
     PricingAck {},
     JobDispatch {
         job_id: String,
@@ -340,8 +349,10 @@ pub fn spawn_relay_loop(app: AppHandle, storage: SharedStorage, relay: RelayHand
                 Ok((ws_stream, _)) => {
                     let (mut write, mut read) = ws_stream.split();
 
+                    let payments_ready = crate::payments::Razorpay::load(&db).is_ok();
                     let initial_msg = match active_token.as_ref() {
                         Some(token) if !token.trim().is_empty() => OutgoingWsMessage::Auth {
+                            payments_ready,
                             machine_id: config.machine_id.clone(),
                             auth_token: Some(token.clone()),
                             pricing: PricingPayload {
@@ -354,6 +365,7 @@ pub fn spawn_relay_loop(app: AppHandle, storage: SharedStorage, relay: RelayHand
                             supports_color: config.supports_color,
                         },
                         _ => OutgoingWsMessage::Register {
+                            payments_ready,
                             machine_id: config.machine_id.clone(),
                             pricing: PricingPayload {
                                 bw_per_page_paise: config.bw_price_paise,
@@ -424,9 +436,19 @@ pub fn spawn_relay_loop(app: AppHandle, storage: SharedStorage, relay: RelayHand
                                 match incoming {
                                     Some(Ok(Message::Text(text))) => {
                                         let current_db = storage.db();
+                                        if let Ok(request) = serde_json::from_str::<crate::payments::Request>(&text) {
+                                            if relay.is_connected() {
+                                                let sender = relay.clone();
+                                                tauri::async_runtime::spawn(async move {
+                                                    sender.send_payment(crate::payments::handle_request(&current_db, request).await);
+                                                });
+                                            }
+                                            continue;
+                                        }
                                         let jobs_dir = storage.jobs_dir();
                                         match handle_ws_text(
                                             &app,
+                                            &relay,
                                             &current_db,
                                             &jobs_dir,
                                             &http,
@@ -434,7 +456,7 @@ pub fn spawn_relay_loop(app: AppHandle, storage: SharedStorage, relay: RelayHand
                                             &mut active_token,
                                             &logger,
                                             &text,
-                                        ).await {
+                                        ) {
                                             WsTextAction::Authenticated => {
                                                 logger.log("INFO", &format!("Connected to Cloud Relay ({})", config.relay_url));
                                                 set_status(
@@ -446,6 +468,8 @@ pub fn spawn_relay_loop(app: AppHandle, storage: SharedStorage, relay: RelayHand
                                                     None,
                                                     Some(None),
                                                 );
+                                                let _ = current_db.replay_payments(&relay, true);
+                                                relay.payment_wakeup.notify_one();
                                                 let app_sync = app.clone();
                                                 let storage_sync = storage.clone();
                                                 let relay_sync = relay.clone();
@@ -453,11 +477,6 @@ pub fn spawn_relay_loop(app: AppHandle, storage: SharedStorage, relay: RelayHand
                                                 tauri::async_runtime::spawn(async move {
                                                     let _ = sync_active_jobs(&app_sync, &storage_sync, &relay_sync, &logger_sync).await;
                                                 });
-                                            }
-                                            WsTextAction::AckJob(ack_job_id) => {
-                                                if let Ok(ack_json) = serde_json::to_string(&OutgoingWsMessage::JobAck { job_id: ack_job_id }) {
-                                                    let _ = write.send(Message::Text(ack_json.into())).await;
-                                                }
                                             }
                                             WsTextAction::RelayError(err_msg) => {
                                                 had_error = true;
@@ -536,7 +555,6 @@ pub fn spawn_relay_loop(app: AppHandle, storage: SharedStorage, relay: RelayHand
 enum WsTextAction {
     None,
     Authenticated,
-    AckJob(String),
     RelayError(String),
 }
 
@@ -577,8 +595,9 @@ fn set_status(
     );
 }
 
-async fn handle_ws_text(
+fn handle_ws_text(
     app: &AppHandle,
+    relay: &RelayHandle,
     db: &Arc<Database>,
     jobs_dir: &std::path::Path,
     http: &reqwest::Client,
@@ -592,6 +611,10 @@ async fn handle_ws_text(
     };
 
     match msg {
+        IncomingWsMessage::RefundAck { job_id, refund_id } => {
+            let _ = db.ack_refund(&job_id, &refund_id);
+            WsTextAction::None
+        }
         IncomingWsMessage::Registered { auth_token, .. }
         | IncomingWsMessage::AuthOk { auth_token, .. } => {
             *active_token = Some(auth_token.clone());
@@ -605,46 +628,29 @@ async fn handle_ws_text(
             files,
             created_at,
         } => {
-            match download_and_save_job(
-                http,
-                jobs_dir,
-                relay_url,
-                active_token.as_deref(),
-                db,
-                logger,
-                &job_id,
-                &otp,
-                print_settings.copies,
-                print_settings.color,
-                &files,
-                created_at,
-            )
-            .await
-            {
-                Ok(job) => {
-                    logger.log(
-                        "INFO",
-                        &format!(
-                            "Received job {} (OTP {}, {} file(s))",
-                            job.id,
-                            job.otp,
-                            job.files.len()
-                        ),
-                    );
-                    let _ = app.emit(EVENT_JOB_RECEIVED, &job);
-                    WsTextAction::AckJob(job_id)
+            // Leave the socket free to service payment RPCs during large downloads.
+            let app = app.clone();
+            let db = Arc::clone(db);
+            let relay = relay.clone();
+            let jobs_dir = jobs_dir.to_path_buf();
+            let http = http.clone();
+            let relay_url = relay_url.to_owned();
+            let token = active_token.clone();
+            let logger = logger.clone();
+            tauri::async_runtime::spawn(async move {
+                match download_and_save_job(
+                    &http, &jobs_dir, &relay_url, token.as_deref(), &db, &logger,
+                    &job_id, &otp, print_settings.copies, print_settings.color, &files, created_at,
+                ).await {
+                    Ok(job) => {
+                        logger.log("INFO", &format!("Received job {} ({} files)", job.id, job.files.len()));
+                        let _ = app.emit(EVENT_JOB_RECEIVED, &job);
+                        relay.send_job_ack(&job_id);
+                    }
+                    Err(err) => logger.log("ERROR", &format!("Failed to receive {job_id}: {err}")),
                 }
-                Err(err) => {
-                    logger.log(
-                        "ERROR",
-                        &format!(
-                            "Failed to process JobDispatch for job {} (OTP {}): {}",
-                            job_id, otp, err
-                        ),
-                    );
-                    WsTextAction::None
-                }
-            }
+            });
+            WsTextAction::None
         }
         IncomingWsMessage::Error { code, message } => {
             eprintln!("[JetPrint WS] Relay error ({code:?}): {message}");
@@ -690,6 +696,20 @@ pub async fn download_and_save_job(
     files: &[IncomingJobFile],
     created_at: Option<String>,
 ) -> Result<PrintJob, String> {
+    if !crate::payments::valid_job_id(job_id) || files.is_empty() ||
+        files.iter().any(|file| !crate::payments::valid_job_id(&file.file_id)) {
+        return Err("Invalid print job".into());
+    }
+    static DOWNLOAD_LOCK: Mutex<()> = Mutex::const_new(());
+    let _guard = DOWNLOAD_LOCK.lock().await;
+    if let Some(existing) = db.get_job_by_id(job_id)? {
+        if !matches!(existing.status, JobStatus::AwaitingDispatch | JobStatus::Pending) {
+            return Err("Job is no longer available".into());
+        }
+        if !existing.files.is_empty() && existing.files.iter().all(|file| std::path::Path::new(&file.local_path).exists()) {
+            return Ok(existing);
+        }
+    }
     let job_dir = jobs_dir.join(job_id);
     tokio::fs::create_dir_all(&job_dir)
         .await
@@ -822,7 +842,10 @@ pub async fn download_and_save_job(
         printed_at: None,
     };
 
-    db.insert_job(&job)?;
+    if let Err(error) = db.insert_job(&job) {
+        crate::storage::delete_job_files(&job, jobs_dir);
+        return Err(error);
+    }
     Ok(job)
 }
 
@@ -899,6 +922,8 @@ pub async fn sync_active_jobs(
             if existing.status == JobStatus::Printed
                 || existing.status == JobStatus::Cancelled
                 || existing.status == JobStatus::Expired
+                || existing.status == JobStatus::PendingRefund
+                || existing.status == JobStatus::Refunded
             {
                 continue;
             }
@@ -1024,6 +1049,7 @@ mod tests {
     #[test]
     fn serializes_auth_and_pricing_with_supported_paper_sizes() {
         let auth_msg = OutgoingWsMessage::Auth {
+            payments_ready: true,
             machine_id: "m-123".to_string(),
             auth_token: Some("tok-1".to_string()),
             pricing: PricingPayload {
@@ -1059,6 +1085,7 @@ mod tests {
     #[test]
     fn serializes_register_message() {
         let msg = OutgoingWsMessage::Register {
+            payments_ready: true,
             machine_id: "m-123".to_string(),
             pricing: PricingPayload {
                 bw_per_page_paise: 200,
