@@ -632,14 +632,14 @@ impl Database {
         self.get_configured_printers()
     }
 
-    /// Sets machine_id to the host deterministic identity and clears auth_token so the kiosk re-registers with the relay.
+    /// Ensures machine_id uses the deterministic hardware ID and clears auth_token so the kiosk re-registers with the relay.
     pub fn reset_machine_identity(&self) -> Result<AppConfig, String> {
-        let new_machine_id = generate_machine_id();
+        let machine_id = generate_machine_id();
         {
             let conn = self.conn.lock().map_err(|e| format!("DB lock poisoned: {e}"))?;
             conn.execute(
                 "UPDATE app_config SET machine_id = ?1, auth_token = NULL WHERE id = 1",
-                params![new_machine_id],
+                params![machine_id],
             )
             .map_err(|e| format!("Failed to reset machine identity: {e}"))?;
         }
@@ -954,13 +954,15 @@ mod tests {
     }
 
     #[test]
-    fn reset_machine_identity_preserves_machine_id_and_clears_auth_token() {
+    fn reset_machine_identity_keeps_machine_id_and_clears_auth_token() {
         let db = Database::open_in_memory().expect("in-memory db");
         let initial = db.get_config().expect("initial config");
         db.update_auth_token(Some("tok_stale")).expect("set token");
 
         let reset = db.reset_machine_identity().expect("reset_machine_identity");
         assert!(reset.machine_id.starts_with("jp-"));
+        assert_eq!(reset.machine_id.len(), 15);
+        assert!(reset.machine_id[3..].chars().all(|c| c.is_ascii_hexdigit()));
         assert_eq!(reset.machine_id, initial.machine_id);
         assert_eq!(reset.auth_token, None);
     }

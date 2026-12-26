@@ -1759,4 +1759,83 @@ describe('JetPrint Cloud Relay', () => {
     expect(termsCleanHtml).toContain('href="/refunds"');
     expect(termsCleanHtml).not.toContain('?machine_id=');
   });
+
+  it('allows re-registering an existing machine_id with a fresh token when offline, while blocking live hijack', async () => {
+    const machineId = 'jp-fixed123456';
+    const ws1 = await connectWs(wsUrl);
+    ws1.send(
+      JSON.stringify({
+        type: 'register',
+        machine_id: machineId,
+        pricing: { bwPerPagePaise: 250, colorPerPagePaise: 1100 },
+      })
+    );
+    const reg1 = await nextMessage<{
+      type: string;
+      machine_id: string;
+      auth_token: string;
+    }>(ws1);
+    expect(reg1.type).toBe('registered');
+    expect(reg1.machine_id).toBe(machineId);
+
+    // While ws1 is actively connected, another socket attempting to register the same machine_id is rejected
+    const hijackWs = await connectWs(wsUrl);
+    hijackWs.send(JSON.stringify({ type: 'register', machine_id: machineId }));
+    const hijackErr = await nextMessage<{ type: string; code: string; message: string }>(hijackWs);
+    expect(hijackErr).toEqual({
+      type: 'error',
+      code: 'AUTH_FAILED',
+      message: 'Use the saved kiosk token',
+    });
+    hijackWs.close();
+
+    // Live socket ws1 remains unaffected
+    ws1.send(JSON.stringify({ type: 'ping' }));
+    const pong = await nextMessage<{ type: string }>(ws1);
+    expect(pong.type).toBe('pong');
+
+    // Disconnect ws1 and wait for relay to mark the socket offline
+    await new Promise<void>((resolve) => {
+      ws1.once('close', () => resolve());
+      ws1.close();
+    });
+    await expect.poll(() => server.store.getKiosk(machineId)?.online, { timeout: 1000 }).toBe(false);
+
+    // Re-registering with the same deterministic machine_id succeeds and rotates auth_token
+    const ws2 = await connectWs(wsUrl);
+    ws2.send(JSON.stringify({ type: 'register', machine_id: machineId }));
+    const reg2 = await nextMessage<{
+      type: string;
+      machine_id: string;
+      auth_token: string;
+      pricing: { bwPerPagePaise: number; colorPerPagePaise: number };
+    }>(ws2);
+    expect(reg2.type).toBe('registered');
+    expect(reg2.machine_id).toBe(machineId);
+    expect(reg2.auth_token).toMatch(/^tok_/);
+    expect(reg2.auth_token).not.toBe(reg1.auth_token);
+    expect(reg2.pricing.bwPerPagePaise).toBe(250);
+    expect(reg2.pricing.colorPerPagePaise).toBe(1100);
+    ws2.close();
+
+    await new Promise<void>((resolve) => {
+      if (ws2.readyState === WebSocket.CLOSED) return resolve();
+      ws2.once('close', () => resolve());
+    });
+
+    // Old token is rejected; new token authenticates cleanly
+    const wsOld = await connectWs(wsUrl);
+    wsOld.send(JSON.stringify({ type: 'auth', machine_id: machineId, auth_token: reg1.auth_token }));
+    const oldErr = await nextMessage<{ type: string; code: string; message: string }>(wsOld);
+    expect(oldErr.type).toBe('error');
+    expect(oldErr.code).toBe('AUTH_FAILED');
+    wsOld.close();
+
+    const wsNew = await connectWs(wsUrl);
+    wsNew.send(JSON.stringify({ type: 'auth', machine_id: machineId, auth_token: reg2.auth_token }));
+    const authOk = await nextMessage<{ type: string; machine_id: string }>(wsNew);
+    expect(authOk.type).toBe('auth_ok');
+    expect(authOk.machine_id).toBe(machineId);
+    wsNew.close();
+  });
 });

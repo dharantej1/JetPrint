@@ -684,7 +684,7 @@ const KioskApp: React.FC = () => {
       setLoadError(
         typeof err === "string"
           ? err
-          : "Failed to re-register kiosk machine ID."
+          : "Failed to re-register kiosk machine."
       );
     } finally {
       setReRegistering(false);
@@ -819,8 +819,8 @@ const KioskApp: React.FC = () => {
           }}
         >
           <span>
-            Relay authentication failed ({relayAuthError}). Re-register to
-            generate a new machine ID and clear the stale token.
+            Relay authentication failed ({relayAuthError}). Clear the stale
+            token and re-register this machine.
           </span>
           <button
             type="button"

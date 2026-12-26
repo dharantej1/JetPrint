@@ -170,7 +170,9 @@ export class KioskWsHub {
         break;
       }
       case 'register': {
-        if (msg.machine_id && this.store.getKiosk(msg.machine_id.trim())) {
+        const requestedId = msg.machine_id?.trim();
+        const activeSocket = requestedId ? this.sockets.get(requestedId) : undefined;
+        if (requestedId && this.store.getKiosk(requestedId) && activeSocket?.readyState === WebSocket.OPEN) {
           this.send(ws, { type: 'error', code: 'AUTH_FAILED', message: 'Use the saved kiosk token' });
           return;
         }

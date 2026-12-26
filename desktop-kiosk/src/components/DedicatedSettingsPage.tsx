@@ -516,17 +516,17 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
   // Re-register machine
   const handleReRegisterMachine = async () => {
     const confirm = window.confirm(
-      "Re-register this machine? This will generate a new machine identity token."
+      "Re-register this machine? This will clear the stale token and re-register the machine."
     );
     if (!confirm) return;
     setReRegistering(true);
     try {
       const next = await resetMachineIdentity();
       onStateUpdated(next);
-      setSaveSuccessMessage("Machine identity re-registered successfully.");
+      setSaveSuccessMessage("Machine re-registered successfully.");
       setTimeout(() => {
         setSaveSuccessMessage((prev) =>
-          prev === "Machine identity re-registered successfully." ? "" : prev
+          prev === "Machine re-registered successfully." ? "" : prev
         );
       }, 4000);
     } catch (err) {
