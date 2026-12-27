@@ -1,15 +1,21 @@
 import { Router } from 'express';
 
+import { documentPage, withMachine } from './site-layout.js';
+import { about, downloads, faq, guide, home, support } from './product-pages.js';
+
 export function servicePages(): Router {
   const router = Router();
   const pages = [
-    { path: '/about', title: 'About JetPrint', body: `
-      <p>JetPrint connects your phone to a nearby self-service printer. You can print a PDF or image without installing an app.</p>
-      <h2>From file to print</h2><ol><li>Scan the QR code at the kiosk or enter its machine ID.</li><li>Choose your files, review the layout and check the total.</li><li>Pay online and follow the collection instructions at your kiosk.</li></ol>` },
+    { path: '/', title: 'Self-service printing', body: home },
+    { path: '/about', title: 'About JetPrint', body: about },
+    { path: '/support', title: 'Project support', body: support },
+    { path: '/downloads', title: 'Downloads', body: downloads },
+    { path: '/how-it-works', title: 'How it works', body: guide },
+    { path: '/faq', title: 'Frequently asked questions', body: faq },
     { path: '/pricing', title: 'Services & pricing', body: `
-      <p>Shop owners set the printing prices for each kiosk. Scan the QR code on your kiosk to see its current rates before choosing your files.</p>
+      <p>The kiosk and relay core are free, open-source software licensed under GNU AGPL v3.</p><p>Each shop owner sets the per-page rates for their kiosk. Scan the QR code on your kiosk to see its current rates before choosing your files.</p>
       <h2>How the total is calculated</h2><p>We group the selected pages using your pages-per-sheet setting and round up to a whole printed side per copy. We multiply by the number of copies and the kiosk’s rate for that document. Double-sided printing places two printed sides on one sheet.</p>
-      <p>Review the total for all documents before opening checkout.</p>` },
+      <p>For example, five selected pages at two pages per side use three billable sides per copy. With duplex enabled, that fits on two sheets. Two copies are billed as six printed sides at the rate set by that kiosk’s owner.</p><p>Review the total for all documents before opening checkout.</p>` },
     { path: '/delivery', title: 'Shipping & collection', body: `
       <p>Collect physical prints at the kiosk you selected. JetPrint offers on-site collection only, with no courier delivery or shipping charge.</p>
       <h2>When your prints are available</h2><p>Once payment is confirmed, the relay sends the job to the kiosk. In self-service mode, enter your six-digit print code at that kiosk. Printing time depends on the queue and printer availability.</p>
@@ -33,23 +39,10 @@ export function servicePages(): Router {
       <h2>Duplicate payments or failed prints</h2><p>Give the operator your machine ID, payment reference and a description of what happened. Ask for the applicable reprint or refund options, how the decision will be communicated and the expected credit time. <a href="/contact">Get help with an order</a>.</p>` },
   ];
   for (const page of pages) {
-    router.get(page.path, (req, res) => {
-      const rawMachineId = req.query.machine_id;
-      const machineId = typeof rawMachineId === 'string' ? rawMachineId.trim() : '';
-      const suffix = machineId ? `?machine_id=${encodeURIComponent(machineId)}` : '';
-      const nav = pages.map(({ path, title }) =>
-        `<a href="${path}${suffix}"${path === page.path ? ' aria-current="page"' : ''}>${title}</a>`).join('');
-      const body = suffix
-        ? page.body.replace(/href="(\/(?:contact|pricing|delivery|refunds))"/g, `href="$1${suffix}"`)
-        : page.body;
-      res.type('html').send(`<!doctype html>
-      <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-      <title>${page.title} | JetPrint</title>
-      <link rel="icon" type="image/png" href="/jetprint.png" />
-      <link rel="apple-touch-icon" href="/jetprint.png" />
-      <link rel="stylesheet" href="/styles.css"></head>
-      <body><div class="app-shell"><header class="topbar"><a class="brand brand-link" href="/upload${suffix}"><img class="brand-logo" src="/jetprint.png" width="38" height="38" alt=""><div><span class="brand-title">JetPrint</span><p class="subtitle">Self-Service Cloud Print</p></div></a><a href="/upload${suffix}">Start a print job</a></header>
-      <main class="service-layout"><article class="service-article"><h1>${page.title}</h1>${body}</article><nav class="service-nav" aria-label="Service information">${nav}</nav></main></div></body></html>`);
+    const content = page.path === '/' ? page.body : `<div class="wrap inner-page"><div class="page-heading"><p class="eyebrow">JETPRINT / CLOUD RELAY</p><h1>${page.title}</h1></div><article class="service-article">${page.body}</article></div>`;
+    const html = documentPage(page.title, content);
+    router.get(page.path === '/how-it-works' ? [page.path, '/guide'] : page.path, (req, res) => {
+      res.type('html').send(withMachine(html, req.query.machine_id));
     });
   }
   return router;

@@ -5,7 +5,7 @@
   let machineId = (params.get('machine_id') || '').trim();
 
   function updateServiceLinks() {
-    const links = document.querySelectorAll('.info-links a, .order-links a');
+    const links = document.querySelectorAll('.site-head a[href^="/"]:not([href="/"]), .site-foot a[href^="/"]:not([href="/"]), .order-links a');
     links.forEach((link) => {
       const rawHref = link.getAttribute('href');
       if (!rawHref) return;
@@ -36,7 +36,7 @@
   }
 
   const state = {
-    pricing: { bwPerPagePaise: 200, colorPerPagePaise: 1000, shopName: '' },
+    pricing: null,
     supportedPaperSizes: ['A4'],
     supportsColor: true,
     docs: [], // { id, file, pageCount, pdfDoc, objectUrl, settings: { copies, color, duplex, orientation, pagesPerSheet, pageRange, paperSize } }
@@ -609,6 +609,7 @@
   }
 
   async function addFiles(fileList) {
+    if (!state.pricing) return;
     showError('');
     for (const file of Array.from(fileList)) {
       if (state.docs.length >= 10) break;

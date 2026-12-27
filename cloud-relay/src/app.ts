@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { footer, header, withMachine } from './site-layout.js';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -5,6 +7,7 @@ import cors from 'cors';
 import express, { type Express } from 'express';
 import { loadConfig, type RelayConfig } from './config.js';
 import { createApiRouter } from './routes/api.js';
+import { getPublishedAssets } from './release-assets.js';
 import { servicePages } from './service-pages.js';
 import { RelayStore } from './store.js';
 import { KioskWsHub } from './ws.js';
@@ -40,12 +43,30 @@ export function createRelayServer(
     })
   );
 
+  app.get('/api/release-assets', async (_req, res) => {
+    try {
+      res.json(await getPublishedAssets());
+    } catch {
+      res.status(503).json({ error: 'Release assets are temporarily unavailable' });
+    }
+  });
+
   app.use('/api', createApiRouter(config, store, wsHub));
 
+  app.get('/', (req, res, next) => {
+    const url = new URL(req.originalUrl, 'http://localhost');
+    if (url.searchParams.has('machine_id')) {
+      res.redirect('/upload' + req.originalUrl.slice(req.originalUrl.indexOf('?')));
+      return;
+    }
+    next();
+  });
   app.use(servicePages());
-  app.use(express.static(PUBLIC_DIR));
+  const uploadHtml = readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf8')
+    .replace('<!--SITE_HEADER-->', header)
+    .replace('<!--SITE_FOOTER-->', footer);
 
-  app.get('/upload', (req, res) => {
+  app.get(['/upload', '/index.html'], (req, res) => {
     if (req.accepts('html', 'json') === 'json') {
       const machineId = String(req.query.machine_id || '').trim();
       const kiosk = machineId ? store.getKiosk(machineId) : undefined;
@@ -67,15 +88,10 @@ export function createRelayServer(
       });
       return;
     }
-    res.sendFile(path.join(PUBLIC_DIR, 'index.html'));
+    res.type('html').send(withMachine(uploadHtml, req.query.machine_id));
   });
 
-  app.get('/', (req, res) => {
-    const qs = req.originalUrl.includes('?')
-      ? req.originalUrl.slice(req.originalUrl.indexOf('?'))
-      : '';
-    res.redirect(`/upload${qs}`);
-  });
+  app.use(express.static(PUBLIC_DIR, { index: false }));
 
   const start = async (): Promise<number> => {
     await store.loadReceipts();
