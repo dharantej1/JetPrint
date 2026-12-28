@@ -24,5 +24,5 @@ export function withMachine(html: string, rawId: unknown) {
   return html.replace(/href="(\/[a-z-]+)"/g, (_, path: string) => `href="${path}?machine_id=${encodeURIComponent(rawId.trim())}"`);
 }
 export function documentPage(title: string, content: string) {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} | JetPrint Cloud Relay</title><link rel="icon" type="image/png" href="/jetprint.png"><link rel="apple-touch-icon" href="/jetprint.png"><link rel="stylesheet" href="/styles.css"><script defer src="/site.js"></script></head><body>${header}<main>${content}</main>${footer}</body></html>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title} | JetPrint Cloud Relay</title><link rel="icon" type="image/png" href="/jetprint.png"><link rel="apple-touch-icon" href="/jetprint.png"><link rel="stylesheet" href="/styles.css"><script defer src="/site.js"></script><script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-1200454086061160" crossorigin="anonymous"></script></head><body>${header}<main>${content}</main>${footer}</body></html>`;
 }
