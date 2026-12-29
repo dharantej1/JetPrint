@@ -221,7 +221,7 @@ JetPrint provides native ARM64 Linux builds (`linux-aarch64`), enabling you to d
 ```sh
 # 1. Install runtime dependencies & JetPrint on Raspberry Pi OS 64-bit
 sudo apt update
-sudo apt install -y libwebkit2gtk-4.1-0 libcups2 libappindicator3-1 librsvg2-2
+sudo apt install -y libwebkit2gtk-4.1-0 libcups2 cups-client libappindicator3-1 librsvg2-2
 sudo apt install ./JetPrint_*_arm64.deb
 
 # 2. Add your printer in CUPS (http://localhost:631)

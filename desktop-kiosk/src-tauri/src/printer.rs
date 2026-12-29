@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use printers::common::base::job::PrinterJobOptions;
+use printers::common::base::printer::{Printer, PrinterState};
 use printers::{get_default_printer, get_printer_by_name, get_printers};
 
 use crate::models::{ConfiguredPrinter, JobFile, PrinterInfo, PrinterPoolType};
@@ -171,7 +172,7 @@ pub fn supports_duplex(printer: &ConfiguredPrinter) -> bool {
     printer.capabilities.iter().any(|cap| cap.eq_ignore_ascii_case("duplex"))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn cups_accepts_offline_queue(status: &str, queue: &str) -> bool {
     let printer_line = format!("printer {queue} ");
     let accepting_line = format!("{queue} accepting requests");
@@ -185,10 +186,23 @@ fn cups_accepts_offline_queue(status: &str, queue: &str) -> bool {
     })
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn windows_queue_can_receive(state: &PrinterState, reasons: &[String]) -> bool {
+    // The library can report OFFLINE even when the queue is also paused or being deleted.
+    let blocked = reasons.iter().any(|reason| {
+        matches!(reason.as_str(), "paused" | "pending_deletion" | "server_unknown")
+    });
+    !blocked && match state {
+        PrinterState::OFFLINE => reasons.iter().any(|reason| reason == "offline"),
+        PrinterState::PAUSED => false,
+        _ => true,
+    }
+}
+
 pub fn available_printers(configured: &[ConfiguredPrinter]) -> Vec<ConfiguredPrinter> {
-    let queues = list_system_printers();
-    #[cfg(target_os = "macos")]
-    let cups_status = if queues.iter().any(|queue| queue.state == "OFFLINE") {
+    let queues = system_queues();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let cups_status = if queues.iter().any(|queue| queue.state == PrinterState::OFFLINE) {
         std::process::Command::new("/usr/bin/lpstat")
             .args(["-p", "-a"])
             .env("LC_ALL", "C")
@@ -204,13 +218,20 @@ pub fn available_printers(configured: &[ConfiguredPrinter]) -> Vec<ConfiguredPri
         if q.name != p.name && q.system_name != p.name {
             return false;
         }
-        if q.state == "OFFLINE" {
-            #[cfg(target_os = "macos")]
-            return cups_status.as_deref().is_some_and(|status| cups_accepts_offline_queue(status, &q.system_name));
-            #[cfg(not(target_os = "macos"))]
-            return false;
+        #[cfg(target_os = "windows")]
+        {
+            windows_queue_can_receive(&q.state, &q.state_reasons)
         }
-        q.state != "PAUSED"
+        #[cfg(not(target_os = "windows"))]
+        {
+            if q.state == PrinterState::OFFLINE {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                return cups_status.as_deref().is_some_and(|status| cups_accepts_offline_queue(status, &q.system_name));
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                return false;
+            }
+            q.state != PrinterState::PAUSED
+        }
     })).cloned().collect()
 }
 
@@ -446,7 +467,7 @@ pub fn print_job_files_pooled(
 
         #[cfg(target_os = "macos")]
         // Submit offline jobs directly to CUPS and let macOS manage delivery.
-        let mac_printed = if printer.state != printers::common::base::printer::PrinterState::OFFLINE
+        let mac_printed = if printer.state != PrinterState::OFFLINE
             && is_pdf_file(file) {
             let is_duplex = file.settings.as_ref().map(|s| s.duplex.as_str()) == Some("2-sided");
             let is_landscape = file
@@ -512,8 +533,8 @@ pub fn print_test_page(printer_name: &str) -> Result<String, String> {
     Ok(format!("Test page sent to '{printer_name}' successfully"))
 }
 
-/// Lists all printers recognized by the operating system, filtering out ghost loopback aliases.
-pub fn list_system_printers() -> Vec<PrinterInfo> {
+/// Lists system queues, filtering out ghost loopback aliases.
+fn system_queues() -> Vec<Printer> {
     let all = get_printers();
     let local_names: std::collections::HashSet<String> = all.iter().map(|p| p.name.clone()).collect();
 
@@ -527,6 +548,11 @@ pub fn list_system_printers() -> Vec<PrinterInfo> {
             }
             true
         })
+        .collect()
+}
+
+pub fn list_system_printers() -> Vec<PrinterInfo> {
+    system_queues().into_iter()
         .map(|p| PrinterInfo {
             name: p.name,
             system_name: p.system_name,
@@ -712,7 +738,7 @@ mod tests {
     use super::*;
     use crate::models::FilePrintSettings;
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn offline_queue_requires_enabled_and_accepting_cups_destination() {
         assert!(cups_accepts_offline_queue(
@@ -731,6 +757,20 @@ mod tests {
             "printer HP_Office_2 is idle. enabled since today\nHP_Office_2 accepting requests since today",
             "HP_Office",
         ));
+    }
+
+    #[test]
+    fn windows_offline_device_can_queue_unless_the_queue_is_blocked() {
+        let accepts = |state, reasons: &[&str]| {
+            windows_queue_can_receive(state, &reasons.iter().map(ToString::to_string).collect::<Vec<_>>())
+        };
+        assert!(accepts(&PrinterState::OFFLINE, &["offline"]));
+        assert!(!accepts(&PrinterState::OFFLINE, &["offline", "paused"]));
+        assert!(!accepts(&PrinterState::OFFLINE, &["offline", "pending_deletion"]));
+        assert!(!accepts(&PrinterState::OFFLINE, &["offline", "server_unknown"]));
+        assert!(!accepts(&PrinterState::OFFLINE, &["not_available"]));
+        assert!(!accepts(&PrinterState::READY, &["paused"]));
+        assert!(accepts(&PrinterState::READY, &[]));
     }
 
     #[test]
