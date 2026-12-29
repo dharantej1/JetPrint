@@ -17,8 +17,8 @@
 - [3. First-Run Setup Wizard (5 Steps)](#3-first-run-setup-wizard-5-steps)
 - [4. Understanding the Connection Status Pill](#4-understanding-the-connection-status-pill)
 - [5. Dedicated Owner Settings Workspace](#5-dedicated-owner-settings-workspace)
-- [6. Printers & Multi-Printer Pools (Managing 10–20+ Printers)](#6-printers--multi-printer-pools-managing-1020-printers)
-  - [Printer Capability Tagging & Smart Pool Routing](#printer-capability-tagging--smart-pool-routing)
+- [6. Printers & Smart Capability Routing (Managing 10–20+ Printers)](#6-printers--smart-capability-routing-managing-1020-printers)
+  - [Per-File Smart Routing & Load Balancing](#per-file-smart-routing--load-balancing)
   - [Cross-Platform Print Engines & Native macOS PDFKit Spooling](#cross-platform-print-engines--native-macos-pdfkit-spooling)
   - [Orientation Fidelity: JPEG EXIF Auto-Rotation & Landscape Normalization](#orientation-fidelity-jpeg-exif-auto-rotation--landscape-normalization)
   - [Per-Page Pricing & Paper Sizes](#per-page-pricing--paper-sizes)
@@ -71,7 +71,7 @@ Download the installer for your OS from the GitHub Releases page, connect your p
      chmod +x JetPrint_*.AppImage
      ./JetPrint_*.AppImage
      ```
-     *Requires `libwebkit2gtk-4.1-0` and `libcups2` on minimal systems (`sudo apt install libwebkit2gtk-4.1-0 libcups2`).*
+     *Requires `libwebkit2gtk-4.1-0`, `libcups2` and `cups-client` on minimal systems (`sudo apt install libwebkit2gtk-4.1-0 libcups2 cups-client`).*
 2. **Add your printer**: Use **System Settings → Printers** or the CUPS web interface at `http://localhost:631`.
 3. **Launch**: Open **JetPrint** from the app menu, complete the [First-Run Setup Wizard](#3-first-run-setup-wizard-5-steps), and verify **Relay Online** in the header.
 
@@ -88,7 +88,7 @@ JetPrint runs directly on ARM64 single-board computers, turning a Raspberry Pi i
 2. Open terminal and install the required runtime libraries:
    ```bash
    sudo apt update
-   sudo apt install -y libwebkit2gtk-4.1-0 libcups2 libappindicator3-1 librsvg2-2
+   sudo apt install -y libwebkit2gtk-4.1-0 libcups2 cups-client libappindicator3-1 librsvg2-2
    ```
 3. Install the JetPrint Debian package:
    ```bash
@@ -259,6 +259,7 @@ Under the **Printers** tab, JetPrint provides an ultra-clean, shop-friendly prin
    - **Default & Status Badges**: Immediate visual indicators for Default and OS Default printers.
    - **Print Modes**: Direct toggle chips for `[✓] Black & White` and `[✓] Color & Photos`. Multi-function inkjets (e.g. Epson L3250) can enable both!
    - **Paper Trays**: Multi-select pills for `[✓] A4`, `[✓] Legal`, `[✓] Letter`, and `[✓] A3`.
+   - **Supported sides**: Choose **Single-sided only** or **Single + double-sided**. Enable duplex only after confirming the queue and driver can print it.
    - **Diagnostic Test Print**: Send an alignment test sheet directly to the printer with one click.
    - **Power Switch**: Enable or disable any printer instantly without disconnecting cables.
 4. **Smart Auto-Detection & Rescan**:
@@ -267,12 +268,13 @@ Under the **Printers** tab, JetPrint provides an ultra-clean, shop-friendly prin
 
 ### Cross-Platform Print Engines & Native macOS PDFKit Spooling
 
-JetPrint works seamlessly across macOS, Linux, and Windows print spoolers:
-- **macOS Native PDFKit Engine (`NSPrintOperation`)**: On macOS (Apple Silicon M1–M4 & Intel), all PDF documents and converted image files route through Apple's native PDFKit subsystem (`macos_print_pdf` using `kPDFPrintPageScaleToFit` and `autoRotate: NO`). This completely eliminates printer driver crashes, unwanted manual paper feed prompts, and rotation distortion common to raw `lp` CUPS commands on macOS.
-- **Linux & CUPS Spooling**: Automatically detects and resolves Bonjour network ghost loopback aliases (e.g. `<PrinterName> @ <Hostname>` mapped back to the canonical system queue), eliminating loopback duplicate entries and ghost printer errors. Uses sanitized CUPS properties (`orientation-requested: 3`, auto tray selection) so printers pull reliably from the main cassette.
-- **Windows (Print Spooler)**: Directly queries Windows Spooler APIs (`winspool`) with automatic device matching.
-- **Non-Blocking Spooling**: Print jobs and test pages run in asynchronous background worker threads (`tokio::task::spawn_blocking`) with 30-second timeouts, keeping the UI completely fluid and responsive during large multi-page spools.
-- **Automatic Default Fallback**: If a targeted printer is disconnected, renamed, or temporarily unavailable, JetPrint automatically reroutes jobs to the system default printer rather than dropping customer prints.
+- **macOS** uses PDFKit for PDF jobs when the printer is available. When the printer reports offline, JetPrint submits directly to CUPS if the matching queue is enabled and accepting requests.
+- **Linux and Raspberry Pi** submit through CUPS. Install `cups-client` on Debian-based systems so JetPrint can use `lpstat` to verify that an offline printer’s queue is enabled and accepting requests.
+- **Windows** submits PDFs through the selected Windows driver. The spooler can accept jobs for an offline device when its queue is eligible. Paused queues and queues pending deletion are excluded.
+
+**Sent to printer** means the operating system accepted the job. If the device is offline, check Print Center, CUPS, or the Windows print queue and allow the existing job to resume.
+
+**Job on hold** means JetPrint could not submit all files to compatible queues. Restore an eligible queue and retry the held job. When a paid duplex job can print single-sided with the same paper and colour, the OTP screen can show the new sheet count and ask the customer to approve that change at the same price.
 
 ### Orientation Fidelity: JPEG EXIF Auto-Rotation & Landscape Normalization
 
@@ -284,18 +286,18 @@ Customer documents arrive from diverse smartphone cameras, scanners, and softwar
 ### Per-File Smart Routing & Load Balancing
 
 - **Smart Pool Matching**: In multi-file orders (e.g., a customer printing both a monochrome report and a color photo), JetPrint automatically splits the order, sending B&W pages to the B&W laser pool and color pages to the photo pool.
-- **Round-Robin Load Balancing**: When multiple printers share a pool, jobs are distributed evenly to maximize output speed.
+- **Round-Robin Load Balancing**: When multiple printers share a pool, jobs are distributed across eligible queues. Each destination must match the requested paper, colour and sides.
 
 ### Per-Page Pricing & Paper Sizes
 
 Under the **Pricing & Paper** tab:
 1. **Per-Page Pricing (₹)**:
    - Set **B&W Price per Page** (default `₹2.00`) and **Color Price per Page** (default `₹10.00`).
-   - Prices sync to Cloud Relay instantly so customers see accurate charges on their phones.
+   - Rates sync to the relay. Customers pay per printed side, including for collage and ID copy sheets, and see both the physical sheet count and total before checkout.
 2. **Color Print Offering**:
    - Toggle **Offer Color Printing to Customers**: When enabled, customers can choose between Black & White and Color. When disabled (e.g. for monochrome-only shops, low ink, or maintenance), the Color option and rate are completely hidden from customer phones, and jobs automatically default to B&W.
 3. **Supported Paper Sizes**:
-   - Toggle enabled sizes (`A4`, `A3`, `Legal`, `Letter`). Disabled sizes are hidden on the mobile upload interface so customers only see available trays.
+   - Toggle enabled sizes (`A4`, `A3`, `Legal`, `Letter`). The workspace lists sizes enabled here that also match an enabled printer. Check both **Pricing & Paper** and **Printers & Capabilities** when a size is missing.
 
 ### Window & Display: Windowed Mode and Fullscreen Toggle
 
@@ -419,5 +421,7 @@ JetPrint features a built-in native updater powered by Rust:
 | **Touchscreen Kiosk has no physical keyboard** | **Self-Service Mode** uses JetPrint's built-in numeric keypad on screen (customers never need an OS keyboard). In **Owner Settings** or **First-Run Setup**, tap the keyboard icon next to any input field to open the built-in touch keyboard. |
 | **Windows Touch Keyboard (TabTip) does not pop up** | If running Windows in desktop mode without tablet auto-invoke, either tap the in-app keyboard button, or enable Windows Touch Keyboard in desktop mode: run PowerShell as Admin: `Set-ItemProperty -Path "HKCU:\Software\Microsoft\TabletTip\1.7" -Name "EnableDesktopModeAutoInvoke" -Value 1`. |
 | **Mobile photo or document prints sideways or upside down** | JetPrint automatically detects and corrects JPEG EXIF orientation tags (1, 3, 6, 8) and normalizes rotated PDF viewports at upload. Ensure the customer has uploaded the original JPEG/PNG or PDF without external screenshot cropping. |
-| **Printer requests manual paper feed / bypass tray** | JetPrint routes macOS prints via native PDFKit with `kPDFPrintPageScaleToFit` and sanitizes CUPS spooler properties (`orientation-requested: 3`, auto tray selection), suppressing manual feed prompts across major printer brands. |
+| **Printer requests manual paper feed / bypass tray** | Check that the requested paper is loaded and that the OS driver’s paper source settings match the intended tray. |
+| **Sent to printer, but no pages have emerged** | Check the OS print queue for a waiting job. If the printer is offline, restore its connection so the queue can resume. |
+| **Job on hold** | Check for an enabled queue that matches the paper size, colour and sides. Restore it and retry the held order, or use the single-sided option if the customer approves it at the kiosk. |
 | **Customer paid during temporary kiosk offline or app restart** | JetPrint guarantees zero lost orders via four layers of protection: (1) **WebSocket Flush**: Upon reconnecting, Cloud Relay automatically flushes all unacknowledged jobs paid while the desktop app was closed; (2) **Active Jobs Sync**: The kiosk automatically syncs with Cloud Relay on reconnect (and whenever clicking **Refresh** in Owner Mode); (3) **On-Demand OTP Fallback**: If a customer enters an OTP at the keypad not yet saved locally, the kiosk fetches the job from Cloud Relay on demand with download retry backoff; (4) **Rush Hour Sweep**: In Rush Hour mode, the recovery sweep loads all pending orders into the FIFO queue and prints them sequentially. |

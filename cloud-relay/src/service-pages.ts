@@ -14,12 +14,15 @@ export function servicePages(): Router {
     { path: '/faq', title: 'Frequently asked questions', body: faq },
     { path: '/pricing', title: 'Services & pricing', body: `
       <p>The kiosk and relay core are free, open-source software licensed under GNU AGPL v3.</p><p>Each shop owner sets the per-page rates for their kiosk. Scan the QR code on your kiosk to see its current rates before choosing your files.</p>
-      <h2>How the total is calculated</h2><p>We group the selected pages using your pages-per-sheet setting and round up to a whole printed side per copy. We multiply by the number of copies and the kiosk’s rate for that document. Double-sided printing places two printed sides on one sheet.</p>
-      <p>For example, five selected pages at two pages per side use three billable sides per copy. With duplex enabled, that fits on two sheets. Two copies are billed as six printed sides at the rate set by that kiosk’s owner.</p><p>Review the total for all documents before opening checkout.</p>` },
+      <h2>Printed sides and physical sheets</h2><p>The kiosk charges for each printed side at its B&amp;W or colour rate. Copies multiply the number of billable sides. On a double-sided job, two printed sides can share one physical sheet.</p>
+      <p>For example, a three-photo collage at two photos per side needs two printed sides. It uses two sheets if printed single-sided or one sheet if printed double-sided. Leaving the spare grid space blank or repeating a photo costs the same because the order still uses two printed sides.</p>
+      <p>Check the physical sheet count, billable sides and final total in the <a href="/upload">print workspace</a> before paying.</p>` },
     { path: '/delivery', title: 'Shipping & collection', body: `
       <p>Collect physical prints at the kiosk you selected. JetPrint offers on-site collection only, with no courier delivery or shipping charge.</p>
       <h2>When your prints are available</h2><p>Once payment is confirmed, the relay sends the job to the kiosk. In self-service mode, enter your six-digit print code at that kiosk. Printing time depends on the queue and printer availability.</p>
-      <h2>If collection is delayed</h2><p>An offline kiosk can receive a pending job when it reconnects while the job is available. If the job expires or the printer stops, <a href="/contact">contact the operator</a> before paying again.</p>` },
+      <h2>Sent to printer</h2><p>The operating system accepted the job. An enabled queue can hold it while the printer is offline. Wait for the printer to finish or ask the operator to check the queue.</p>
+      <h2>Job on hold</h2><p>The kiosk could not submit the job with the selected settings. The operator can restore a compatible queue and retry. If double-sided printing is unavailable and a compatible single-sided option exists, the kiosk can show the revised sheet count and ask for your approval.</p>
+      <h2>If collection is delayed</h2><p>If the kiosk was disconnected from the relay, it can receive a pending job after reconnecting while the job is available. <a href="/contact">Contact the operator</a> before making another payment.</p>` },
     { path: '/contact', title: 'Contact us', body: `
       <p>For help with a print job or payment, speak to the operator at the kiosk you selected. You can find the machine ID beside the kiosk’s QR code or in your print job details.</p>
       <h2>Help with a payment</h2><p>Have the machine ID, payment reference, amount and approximate payment time ready. Keep your print code, banking OTP and UPI PIN private.</p>
