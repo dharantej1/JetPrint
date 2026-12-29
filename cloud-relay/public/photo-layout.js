@@ -9,6 +9,10 @@ window.PhotoLayout = (() => {
     9: [3, 3],
     12: [3, 4],
   };
+  const counts = Object.keys(grids).map(Number);
+  const grid = (count) => grids[count] ?? grids[1];
+  const hasEmptyCells = (project) => project?.kind === 'collage' &&
+    project.items.length > 0 && project.items.length % project.count !== 0;
   const mm = 72 / 25.4;
   function draw(project, dimensions, index, scale, color) {
     const { width, height } = dimensions;
@@ -18,7 +22,9 @@ window.PhotoLayout = (() => {
     ctx.fillStyle = 'white';
     ctx.fillRect(0, 0, width, height);
     const id = project.kind === 'id';
-    const [columns, rows] = id ? (project.stacked ? [1, 2] : [2, 1]) : grids[project.count];
+    const [portraitCols, portraitRows] = grid(project.count);
+    const [columns, rows] = id ? (project.stacked ? [1, 2] : [2, 1])
+      : width > height ? [portraitRows, portraitCols] : [portraitCols, portraitRows];
     const margin = 18,
       gap = 8;
     const cellWidth = (width - 2 * margin - (columns - 1) * gap) / columns;
@@ -26,6 +32,12 @@ window.PhotoLayout = (() => {
     const entries = id
       ? project.items
       : project.items.slice(index * project.count, (index + 1) * project.count);
+    if (!id && entries.length && project.gridFill === 'repeat') {
+      const occupied = entries.length;
+      for (let i = occupied; i < project.count; i++) {
+        entries.push(project.items[(i - occupied) % project.items.length]);
+      }
+    }
     entries.forEach((item, i) => {
       if (!item) return;
       const factor = project.large ? 1.15 : 1;
@@ -70,7 +82,9 @@ window.PhotoLayout = (() => {
     });
     return canvas;
   }
-  async function pdf(doc, dimensions) {
+  async function pdf(doc, paper) {
+    const dimensions = doc.settings.orientation === 'landscape'
+      ? { width: paper.height, height: paper.width } : paper;
     const pdf = await PDFLib.PDFDocument.create();
     for (let i = 0; i < doc.pageCount; i++) {
       const canvas = draw(doc.project, dimensions, i, 300 / 72, doc.settings.color);
@@ -84,5 +98,5 @@ window.PhotoLayout = (() => {
     }
     return new File([await pdf.save()], doc.file.name, { type: 'application/pdf' });
   }
-  return { draw, pdf };
+  return { counts, grid, hasEmptyCells, draw, pdf };
 })();

@@ -150,6 +150,11 @@ const KioskApp: React.FC = () => {
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [queueError, setQueueError] = useState("");
+  useEffect(() => {
+    if (!queueError) return;
+    const timeout = window.setTimeout(() => setQueueError(""), 10000);
+    return () => window.clearTimeout(timeout);
+  }, [queueError]);
   const [relayStatus, setRelayStatus] = useState<RelayStatus>("connecting");
   const [relayMessage, setRelayMessage] = useState<string | null>(null);
   const [relayAuthError, setRelayAuthError] = useState<string | null>(null);
@@ -809,9 +814,16 @@ const KioskApp: React.FC = () => {
         </div>
       </header>
 
-      {(loadError || queueError) && (
-        <div className="status-banner error" style={{ maxWidth: "100%" }}>
-          <span>{loadError || queueError}</span>
+      {loadError && (
+        <div className="status-banner error" role="alert">{loadError}</div>
+      )}
+      {queueError && (
+        <div className="status-banner error queue-notice" role="status"
+          style={{ maxWidth: "100%", justifyContent: "space-between", flexWrap: "wrap" }}>
+          <span>{queueError}</span>
+          <button className="btn-secondary" type="button" onClick={() => setQueueError("")}>
+            Dismiss
+          </button>
         </div>
       )}
 
@@ -893,6 +905,7 @@ const KioskApp: React.FC = () => {
               onConfirmSimplex={() => { if (simplexOffer?.otp === otp) void handleVerifyAndPrint(simplexOffer.jobId); }}
               status={otpStatus}
               feedbackMessage={otpMessage}
+              onDismissFeedback={() => { setOtpStatus("idle"); setOtpMessage(""); setSimplexOffer(null); }}
               printedJob={printedJob}
               disabled={!loaded || !kioskState.setupComplete}
             />
@@ -922,6 +935,7 @@ const KioskApp: React.FC = () => {
               onConfirmSimplex={() => { if (simplexOffer?.otp === otp) void handleVerifyAndPrint(simplexOffer.jobId); }}
             status={otpStatus}
             feedbackMessage={otpMessage}
+              onDismissFeedback={() => { setOtpStatus("idle"); setOtpMessage(""); setSimplexOffer(null); }}
             printedJob={printedJob}
             disabled={!loaded || !kioskState.setupComplete}
             onNavigateToQr={() => {

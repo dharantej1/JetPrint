@@ -16,7 +16,6 @@
     <div class="topbar"><div><h1>Print workspace</h1><p class="subtitle" id="shopName">Self-Service Cloud Print</p></div>
       <div class="topbar-actions">
         <span class="status-pill" role="status" id="kioskStatus">Checking…</span>
-        <button type="button" class="btn btn-sm btn-primary" id="topUploadBtn" hidden>+ Upload</button>
       </div>
     </div>
 
@@ -73,19 +72,26 @@
           <span id="colorRateEmptyContainer">Color: <strong id="colorRateEmpty">…</strong>/pg</span>
           <span id="paperSizesEmptyRow">Sizes: <strong id="paperSizesEmpty">A4</strong></span>
         </div>
-        <div class="photo-services">
-          <button class="btn btn-secondary" data-project="collage">Photo collage</button>
-          <button class="btn btn-secondary" data-project="id">ID card copy</button>
-        </div>
-        <button class="dropzone" id="dropzone" type="button">
-          <span class="dropzone-icon" aria-hidden="true">↑</span>
-          <span class="dropzone-title">Select files</span>
-          <span class="dropzone-sub">PDF, PNG, JPG or WebP · Up to 10 files, 25 MB each</span>
+        <button type="button" class="dropzone" id="dropzone" aria-haspopup="dialog"
+          aria-labelledby="dropzoneLabel" aria-describedby="dropzoneHelp">
+          <svg class="upload-zone-icon" aria-hidden="true" width="28" height="28" viewBox="0 0 24 24"
+            fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 15V3m-4 4 4-4 4 4M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/>
+          </svg>
+          <span id="dropzoneLabel">Choose what to add</span>
+          <span class="dropzone-sub" id="dropzoneHelp">Or drop files here · PDF, PNG, JPG or WebP · Up to 10 files, 25 MB each</span>
         </button>
       </section>
 
       <!-- QwikPrint-style Document Carousel + Per-Document Settings -->
       <section id="workspaceSection" hidden>
+        <div class="order-items-bar">
+          <div class="order-items-summary">
+            <h2>Order items</h2>
+            <span id="orderItemCount" aria-live="polite">0 items</span>
+          </div>
+          <button type="button" class="btn order-add-btn" id="addToOrder" aria-haspopup="dialog">+ Add to order</button>
+        </div>
         <div class="card carousel-card">
           <div class="carousel-header">
             <span class="doc-counter" id="docCounter">1 / 1</span>
@@ -112,19 +118,31 @@
 
         <div class="workspace-controls">
         <section class="card settings-card" id="photoEditor" hidden>
-          <h2 id="projectHeading"></h2>
+          <h2 id="projectHeading">Photos</h2>
           <div id="photoItems" class="photo-items"></div>
+          <div id="photoActions" class="photo-selection" hidden></div>
           <div class="photo-services">
             <button class="btn btn-secondary" id="addPhotos">Add photos</button>
-            <button class="btn btn-secondary" id="addCardBack">Add back</button>
           </div>
           <div class="photo-options">
-            <label>Layout <select id="photoGrid"></select></label>
-            <label id="photoFitLabel">Framing <select id="photoFit"><option value="fit">Fit entire photo</option><option value="fill">Fill cell</option></select></label>
-            <label id="cutLabel"><input type="checkbox" id="cutLines"> Cut lines</label>
-            <label id="idSizeLabel">Card size <select id="idSize"><option>Real size</option><option>Enlarged (115%)</option></select></label>
+            <label id="photoGridLabel">Layout <select id="photoGrid"></select></label>
+            <label id="collageFillField" hidden>Empty grid spaces
+              <select id="collageGridFill">
+                <option value="" disabled>Choose what to do</option>
+                <option value="blank">Leave empty</option>
+                <option value="repeat">Repeat photos</option>
+              </select>
+            </label>
           </div>
-          <p class="muted" id="projectNote"></p>
+          <details class="photo-layout-options" id="photoLayoutOptions">
+            <summary>Layout options</summary>
+            <div class="photo-options">
+              <label id="photoFitLabel">Framing <select id="photoFit"><option value="fit">Fit entire photo</option><option value="fill">Fill cell</option></select></label>
+              <label id="cutLabel"><input type="checkbox" id="cutLines"> Cut lines</label>
+              <label id="idSizeLabel">Card size <select id="idSize"><option>Real size</option><option>Enlarged (115%)</option></select></label>
+            </div>
+          </details>
+          <p class="muted" id="projectNote" aria-live="polite"></p>
           <input type="file" id="photoInput" accept="image/jpeg,image/png,image/webp" hidden>
         </section>
         <!-- Per-Document Settings -->
@@ -177,22 +195,23 @@
             </div>
           </div>
 
+          <div class="photo-options" id="pagesPerSheetOptions">
+            <label><span id="gridLabel">Pages per sheet</span> <select id="ppsGroup"></select></label>
+            <label id="imageFillField" hidden>Empty grid spaces
+              <select id="imageGridFill">
+                <option value="" disabled>Choose what to do</option>
+                <option value="blank">Leave empty</option>
+                <option value="repeat">Repeat this image</option>
+              </select>
+            </label>
+          </div>
+
           <button type="button" class="more-toggle" aria-expanded="false" aria-controls="morePanel" id="moreToggleBtn">
             <span>More Options</span>
             <span id="moreToggleIcon">▾</span>
           </button>
 
           <div class="more-panel" id="morePanel" hidden>
-            <div class="setting-block">
-              <span class="setting-label">Pages Per Sheet</span>
-              <div class="segmented quad" id="ppsGroup">
-                <button type="button" class="seg-btn active" data-pps="1">1 on 1</button>
-                <button type="button" class="seg-btn" data-pps="2">2 on 1</button>
-                <button type="button" class="seg-btn" data-pps="4">4 on 1</button>
-                <button type="button" class="seg-btn" data-pps="6">6 on 1</button>
-              </div>
-            </div>
-
             <div class="setting-block">
               <span class="setting-label">Pages to print</span>
               <div id="pageModeGroup" class="segmented" role="group" aria-label="Pages to print">
@@ -217,10 +236,6 @@
               </form>
             </div>
           </div>
-        </div>
-        <div class="photo-services">
-          <button class="btn btn-secondary" data-project="collage">Add collage</button>
-          <button class="btn btn-secondary" data-project="id">Add ID card copy</button>
         </div>
         </div>
       </section>
@@ -250,6 +265,7 @@
     <div id="checkoutFooter"><div class="sticky-footer" id="stickyFooter" hidden>
       <div class="footer-info">
         <div class="order-links"><a href="/terms" target="_blank" rel="noopener">Terms</a> · <a href="/refunds" target="_blank" rel="noopener">Refunds</a></div>
+        <p class="footer-pages" id="gridChoiceNote" role="status" hidden></p>
         <div class="footer-pages"><span id="totalPagesLabel">0</span> billable pages</div>
         <div class="footer-total" id="totalPriceDisplay"><span id="totalCostLabel">…</span></div>
       </div>
@@ -280,6 +296,43 @@
   </dialog>
 
   <script defer src="/site.js"></script>
+  <dialog id="orderActions" class="card" aria-labelledby="orderActionsHeading">
+    <div class="order-dialog-header">
+      <h2 id="orderActionsHeading">Choose what to add</h2>
+      <form method="dialog"><button class="icon-btn" aria-label="Close chooser">×</button></form>
+    </div>
+    <div class="order-action-list">
+      <button type="button" class="order-option" id="printFilesAction" aria-labelledby="printFilesTitle" aria-describedby="printFilesDescription">
+        <svg class="order-option-icon" aria-hidden="true" viewBox="0 0 24 24">
+          <path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10zM13 3v7h7M8 14h8m-8 3h5"/>
+        </svg>
+        <span>
+          <strong id="printFilesTitle">Print files</strong>
+          <span class="order-option-description" id="printFilesDescription">Print PDFs and images as separate items.</span>
+        </span>
+      </button>
+      <button type="button" class="order-option" data-project="collage" aria-labelledby="collageTitle" aria-describedby="collageDescription">
+        <svg class="order-option-icon" aria-hidden="true" viewBox="0 0 24 24">
+          <rect x="3" y="3" width="18" height="18" rx="2"/>
+          <path d="M3 12h18M12 3v18"/>
+        </svg>
+        <span>
+          <strong id="collageTitle">Make a photo collage</strong>
+          <span class="order-option-description" id="collageDescription">Arrange different photos together on a sheet.</span>
+        </span>
+      </button>
+      <button type="button" class="order-option" data-project="id" aria-labelledby="copyIdTitle" aria-describedby="copyIdDescription">
+        <svg class="order-option-icon" aria-hidden="true" viewBox="0 0 24 24">
+          <rect x="2" y="5" width="20" height="14" rx="3"/>
+          <circle cx="8" cy="10" r="2"/><path d="M5 16c.3-3 5.7-3 6 0m3-6h4m-4 4h4"/>
+        </svg>
+        <span>
+          <strong id="copyIdTitle">Copy an ID card</strong>
+          <span class="order-option-description" id="copyIdDescription">Crop the front and optional back, then print both on one side.</span>
+        </span>
+      </button>
+    </div>
+  </dialog>
   <dialog id="cropDialog" class="card" aria-labelledby="cropHeading">
     <h2 id="cropHeading">Edit crop</h2><p role="status" class="muted"></p>
     <canvas aria-label="Crop preview with four draggable corners"></canvas>

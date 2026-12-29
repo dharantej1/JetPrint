@@ -24,7 +24,7 @@ function createPhotoEditor(state, refresh, showError, paperDimensions, eligible)
       eligible({ ...settings, color: true }) && (kind === 'collage' || !eligible(settings));
     state.docs.push({
       file: {
-        name: kind === 'id' ? 'ID card copy.pdf' : 'Photo collage.pdf',
+        name: kind === 'id' ? 'ID card copy' : 'Photo collage',
         type: 'application/pdf',
       },
       settings,
@@ -45,7 +45,12 @@ function createPhotoEditor(state, refresh, showError, paperDimensions, eligible)
   }
   document
     .querySelectorAll('[data-project]')
-    .forEach((b) => (b.onclick = () => create(b.dataset.project)));
+    .forEach((button) => {
+      button.onclick = () => {
+        button.closest('dialog').close();
+        create(button.dataset.project);
+      };
+    });
 
   function choose(slot) {
     destination = { doc: active(), slot };
@@ -54,7 +59,6 @@ function createPhotoEditor(state, refresh, showError, paperDimensions, eligible)
     input.click();
   }
   byId('addPhotos').onclick = () => choose(0);
-  byId('addCardBack').onclick = () => choose(1);
 
   input.onchange = async () => {
     const { doc, slot } = destination,
@@ -112,14 +116,13 @@ function createPhotoEditor(state, refresh, showError, paperDimensions, eligible)
     if (!p) return;
     const id = p.kind === 'id';
     doc.pageCount = id ? 1 : Math.max(1, Math.ceil(p.items.length / p.count));
-    byId('projectHeading').textContent = id ? 'ID card copy' : 'Photo collage';
-    byId('addPhotos').textContent = id
-      ? p.items[0]
-        ? 'Replace front'
-        : 'Add front'
-      : 'Add photos';
-    byId('addCardBack').hidden = !id;
-    byId('addCardBack').textContent = p.items[1] ? 'Replace back' : 'Add back (optional)';
+    byId('projectHeading').textContent = id ? 'Card sides' : 'Photos';
+    byId('addPhotos').hidden = id;
+    byId('addPhotos').parentElement.hidden = id;
+    const duplex = doc.settings.duplex === '2-sided';
+    const sheets = Math.ceil(doc.pageCount / (duplex ? 2 : 1));
+    byId('photoGridLabel').firstChild.textContent = id ? 'Placement ' : duplex ? 'Photos per side ' : 'Photos per sheet ';
+    byId('photoLayoutOptions').hidden = !p.items.some(Boolean);
     byId('photoFitLabel').hidden = byId('cutLabel').hidden = id;
     byId('idSizeLabel').hidden = !id;
     const grid = byId('photoGrid');
@@ -130,12 +133,19 @@ function createPhotoEditor(state, refresh, showError, paperDimensions, eligible)
             ['stacked', 'One below the other'],
             ['beside', 'Side by side'],
           ]
-        : [1, 2, 3, 4, 6, 8, 9, 12].map((n) => [n, n + ' per sheet']),
+        : PhotoLayout.counts.map((n) => [n, n + (duplex ? ' per side' : ' per sheet')]),
       id ? (p.stacked ? 'stacked' : 'beside') : p.count,
     );
     grid.onchange = () => {
       if (id) p.stacked = grid.value === 'stacked';
       else p.count = Number(grid.value);
+      refresh();
+    };
+    const gridFill = byId('collageGridFill');
+    byId('collageFillField').hidden = !PhotoLayout.hasEmptyCells(p);
+    gridFill.value = p.gridFill || '';
+    gridFill.onchange = () => {
+      p.gridFill = gridFill.value;
       refresh();
     };
     const fit = byId('photoFit');
@@ -160,68 +170,100 @@ function createPhotoEditor(state, refresh, showError, paperDimensions, eligible)
       ? 'This arrangement exceeds the printable width. Stack the images, choose real size, or select larger paper.'
       : id
         ? 'Front and optional back share one printed face. Real size is 85.6 × 54 mm.'
-        : p.items.length + ' photos · ' + doc.pageCount + ' sheet(s) per copy';
+        : p.items.length + ' photos · ' + sheets + (sheets === 1 ? ' sheet' : ' sheets') + ' per copy';
     const list = byId('photoItems');
+    const editor = byId('photoActions');
+    const index = p.selectedIndex;
+    const selected = p.items[index];
+    list.classList.toggle('id-slots', id);
     list.replaceChildren();
-    p.items.forEach((item, i) => {
-      if (!item) return;
-      const row = document.createElement('div');
-      row.className = 'photo-item';
-      const thumbnail = PhotoCrop.scaled(item.image, 70);
-      row.append(thumbnail);
-      const name = document.createElement('span');
-      name.textContent = id ? (i ? 'Back' : 'Front') : item.name;
-      row.append(name);
-      const actions = document.createElement('div');
-      actions.className = 'photo-item-actions';
-      row.append(actions);
-      const action = (label, fn) => {
-        const b = document.createElement('button');
-        b.type = 'button';
-        b.className = 'btn btn-sm btn-secondary';
-        b.textContent = label;
-        b.onclick = fn;
-        actions.append(b);
-      };
-      action('Crop', () => PhotoCrop.edit(item, refresh));
-      action('Rotate', () => {
-        item.turn = (item.turn + 1) % 4;
-        refresh();
-      });
-      if (!id && i > 0)
-        action('Move earlier', () => {
-          [p.items[i - 1], p.items[i]] = [item, p.items[i - 1]];
-          refresh();
-        });
-      if (!id && p.fill) {
-        for (const [axis, label] of [
-          ['panX', 'Horizontal position'],
-          ['panY', 'Vertical position'],
-        ]) {
-          const control = document.createElement('input');
-          control.type = 'range';
-          control.min = '-1';
-          control.max = '1';
-          control.step = '.05';
-          control.value = item[axis];
-          control.setAttribute('aria-label', label + ' for ' + item.name);
-          control.onchange = () => {
-            item[axis] = Number(control.value);
-            refresh();
-          };
-          const wrap = document.createElement('label');
-          wrap.textContent = label;
-          wrap.append(control);
-          row.append(wrap);
-        }
+    editor.replaceChildren();
+    editor.hidden = !selected;
+
+    const selectPhoto = (i) => {
+      p.selectedIndex = i === index ? undefined : i;
+      refresh();
+      list.querySelectorAll('button')[i]?.focus();
+    };
+    const entries = id ? [p.items[0], p.items[1]] : p.items;
+    entries.forEach((item, i) => {
+      const label = id ? (i === 0 ? 'Front' : 'Back') : `Photo ${i + 1}`;
+      const tile = document.createElement('button');
+      tile.type = 'button';
+      tile.className = 'photo-tile';
+      if (item) {
+        const thumbnail = PhotoCrop.scaled(item.image, 120);
+        thumbnail.style.transform = `rotate(${item.turn * 90}deg)`;
+        tile.append(thumbnail);
+        tile.setAttribute('aria-pressed', String(i === index));
+        tile.onclick = () => selectPhoto(i);
+      } else {
+        tile.onclick = () => choose(i);
       }
-      action('Remove', () => {
-        if (id) delete p.items[i];
-        else p.items.splice(i, 1);
-        refresh();
-      });
-      list.append(row);
+      const caption = document.createElement('span');
+      caption.textContent = item ? label : i === 0 ? 'Add front' : 'Add back (optional)';
+      tile.append(caption);
+      list.append(tile);
     });
+    if (!selected) return;
+
+    const actions = document.createElement('div');
+    actions.className = 'photo-item-actions';
+    const action = (label, fn) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'btn btn-sm btn-secondary';
+      button.textContent = label;
+      button.onclick = fn;
+      actions.append(button);
+    };
+    if (!id && p.items.length > 1) {
+      const label = document.createElement('label');
+      label.textContent = `Move photo ${index + 1} to position`;
+      const position = document.createElement('select');
+      selectOptions(position, p.items.map((_, i) => [i, `Position ${i + 1}`]), index);
+      position.onchange = () => {
+        const target = Number(position.value);
+        p.items.splice(index, 1);
+        p.items.splice(target, 0, selected);
+        p.selectedIndex = target;
+        refresh();
+        list.querySelectorAll('button')[target]?.focus();
+      };
+      label.append(position);
+      editor.append(label);
+    }
+    editor.append(actions);
+    action('Crop', () => PhotoCrop.edit(selected, refresh));
+    action('Rotate', () => {
+      selected.turn = (selected.turn + 1) % 4;
+      refresh();
+    });
+    if (id) action('Replace', () => choose(index));
+    action('Remove', () => {
+      if (id) delete p.items[index];
+      else p.items.splice(index, 1);
+      p.selectedIndex = undefined;
+      refresh();
+    });
+    if (!id && p.fill) {
+      for (const [axis, label] of [['panX', 'Horizontal position'], ['panY', 'Vertical position']]) {
+        const control = document.createElement('input');
+        control.type = 'range';
+        control.min = '-1';
+        control.max = '1';
+        control.step = '.05';
+        control.value = selected[axis];
+        control.onchange = () => {
+          selected[axis] = Number(control.value);
+          refresh();
+        };
+        const wrap = document.createElement('label');
+        wrap.textContent = label;
+        wrap.append(control);
+        editor.append(wrap);
+      }
+    }
   }
   return { render, fits };
 }

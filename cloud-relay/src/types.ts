@@ -43,7 +43,7 @@ export interface PrintSettings {
 
 export type DuplexMode = '1-sided' | '2-sided';
 export type OrientationMode = 'portrait' | 'landscape';
-export type PagesPerSheet = 1 | 2 | 4 | 6;
+export type PagesPerSheet = 1 | 2 | 3 | 4 | 6 | 8 | 9 | 12;
 
 export interface FilePrintSettings {
   copies: number;
@@ -55,6 +55,7 @@ export interface FilePrintSettings {
   paperSize?: string;
   printReady?: boolean;
   photoLayout?: boolean;
+  imageGridFill?: 'blank' | 'repeat';
 }
 
 export interface JobFileRecord {

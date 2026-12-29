@@ -171,12 +171,47 @@ pub fn supports_duplex(printer: &ConfiguredPrinter) -> bool {
     printer.capabilities.iter().any(|cap| cap.eq_ignore_ascii_case("duplex"))
 }
 
+#[cfg(target_os = "macos")]
+fn cups_accepts_offline_queue(status: &str, queue: &str) -> bool {
+    let printer_line = format!("printer {queue} ");
+    let accepting_line = format!("{queue} accepting requests");
+    let enabled = status.lines().any(|line| {
+        line.strip_prefix(&printer_line).is_some_and(|state| {
+            state.starts_with("is idle.") || state.starts_with("now printing ")
+        })
+    });
+    enabled && status.lines().any(|line| {
+        line == accepting_line || line.strip_prefix(&accepting_line).is_some_and(|rest| rest.starts_with(' '))
+    })
+}
+
 pub fn available_printers(configured: &[ConfiguredPrinter]) -> Vec<ConfiguredPrinter> {
     let queues = list_system_printers();
-    configured.iter().filter(|p| p.enabled && queues.iter().any(|q|
-        (q.name == p.name || q.system_name == p.name)
-            && q.state != "OFFLINE" && q.state != "PAUSED"
-    )).cloned().collect()
+    #[cfg(target_os = "macos")]
+    let cups_status = if queues.iter().any(|queue| queue.state == "OFFLINE") {
+        std::process::Command::new("/usr/bin/lpstat")
+            .args(["-p", "-a"])
+            .env("LC_ALL", "C")
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+    } else {
+        None
+    };
+
+    configured.iter().filter(|p| p.enabled && queues.iter().any(|q| {
+        if q.name != p.name && q.system_name != p.name {
+            return false;
+        }
+        if q.state == "OFFLINE" {
+            #[cfg(target_os = "macos")]
+            return cups_status.as_deref().is_some_and(|status| cups_accepts_offline_queue(status, &q.system_name));
+            #[cfg(not(target_os = "macos"))]
+            return false;
+        }
+        q.state != "PAUSED"
+    })).cloned().collect()
 }
 
 fn matches_file(p: &ConfiguredPrinter, file: &JobFile, job_color: bool) -> bool {
@@ -364,10 +399,24 @@ pub fn print_job_files_pooled(
                 return Err(format!("Job on hold: {size} paper is no longer available at this kiosk."));
             }
         }
-        let name = match file_printer_overrides.and_then(|map| map.get(&file.file_id)) {
+        let override_name = file_printer_overrides.and_then(|map| map.get(&file.file_id));
+        let name = match override_name {
             Some(name) => available.iter().find(|p| &p.name == name && matches_file(p, file, color)).map(|p| p.name.clone()),
             None => route_file_to_printer(file, color, &available, default_printer),
-        }.ok_or_else(|| format!("Job on hold: no available printer matches the paper, colour and sides for {}. Restore a compatible printer and retry.", file.filename))?;
+        }.ok_or_else(|| {
+            let compatible = configured_printers.iter().any(|p| {
+                override_name.is_none_or(|name| &p.name == name) && matches_file(p, file, color)
+            });
+            if compatible {
+                "Job on hold: the matching print queue is unavailable. Check the printer and retry.".into()
+            } else {
+                let settings = file.settings.as_ref();
+                let paper = settings.and_then(|s| s.paper_size.as_deref()).unwrap_or("A4");
+                let mode = if settings.map_or(color, |s| s.color) { "colour" } else { "B&W" };
+                let sides = if settings.is_some_and(|s| s.duplex == "2-sided") { "double-sided" } else { "single-sided" };
+                format!("Job on hold: no enabled printer is configured for {paper}, {mode}, {sides}. Check Printers & Capabilities.")
+            }
+        })?;
         let printer = get_printers().into_iter().find(|p| p.name == name || p.system_name == name)
             .ok_or_else(|| format!("Job on hold: printer {name} is unavailable. Restore it and retry."))?;
         destinations.push(printer);
@@ -396,7 +445,9 @@ pub fn print_job_files_pooled(
         };
 
         #[cfg(target_os = "macos")]
-        let mac_printed = if is_pdf_file(file) {
+        // Submit offline jobs directly to CUPS and let macOS manage delivery.
+        let mac_printed = if printer.state != printers::common::base::printer::PrinterState::OFFLINE
+            && is_pdf_file(file) {
             let is_duplex = file.settings.as_ref().map(|s| s.duplex.as_str()) == Some("2-sided");
             let is_landscape = file
                 .settings
@@ -660,6 +711,27 @@ pub fn print_job_files(
 mod tests {
     use super::*;
     use crate::models::FilePrintSettings;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn offline_queue_requires_enabled_and_accepting_cups_destination() {
+        assert!(cups_accepts_offline_queue(
+            "printer HP_Office is idle. enabled since today\nHP_Office accepting requests since today",
+            "HP_Office",
+        ));
+        assert!(!cups_accepts_offline_queue(
+            "printer HP_Office disabled since today\nHP_Office accepting requests since today",
+            "HP_Office",
+        ));
+        assert!(!cups_accepts_offline_queue(
+            "printer HP_Office is idle. enabled since today\nHP_Office not accepting requests since today",
+            "HP_Office",
+        ));
+        assert!(!cups_accepts_offline_queue(
+            "printer HP_Office_2 is idle. enabled since today\nHP_Office_2 accepting requests since today",
+            "HP_Office",
+        ));
+    }
 
     #[test]
     fn builds_per_file_print_properties_and_falls_back_to_job_defaults() {

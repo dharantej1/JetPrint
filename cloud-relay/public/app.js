@@ -52,7 +52,8 @@
   const els = {
     shopName: document.getElementById('shopName'),
     kioskStatus: document.getElementById('kioskStatus'),
-    topUploadBtn: document.getElementById('topUploadBtn'),
+    addToOrder: document.getElementById('addToOrder'),
+    orderActions: document.getElementById('orderActions'),
     fileInput: document.getElementById('fileInput'),
     activeOtpContainer: document.getElementById('activeOtpContainer'),
     machineLookupCard: document.getElementById('machineLookupCard'),
@@ -72,6 +73,7 @@
     dropzone: document.getElementById('dropzone'),
     workspaceSection: document.getElementById('workspaceSection'),
     docCounter: document.getElementById('docCounter'),
+    orderItemCount: document.getElementById('orderItemCount'),
     docConfigBadges: document.getElementById('docConfigBadges'),
     activeDocName: document.getElementById('activeDocName'),
     deleteDocBtn: document.getElementById('deleteDocBtn'),
@@ -342,7 +344,7 @@
       case 'printing':
         return 'Printing...';
       case 'printed':
-        return 'Print Completed!';
+        return 'Sent to printer';
       case 'failed':
         return 'Print Failed';
       case 'cancelled':
@@ -611,6 +613,23 @@
     await page.render({ canvasContext: ctx, viewport }).promise;
   }
 
+  function isImageFile(file) {
+    return /^image\/(png|jpeg|webp)$/i.test(file.type) || /\.(png|jpe?g|webp)$/i.test(file.name);
+  }
+
+  async function fileForPrint(doc) {
+    if (doc.project) return PhotoLayout.pdf(doc, getPaperDimensions(doc.settings.paperSize));
+    if (doc.file.type !== 'image/webp' && !/\.webp$/i.test(doc.file.name)) return doc.file;
+    // The relay's PDF library accepts PNG and JPEG images.
+    const image = new Image();
+    image.src = doc.objectUrl;
+    await image.decode();
+    const canvas = PhotoCrop.scaled(image, 3000);
+    const png = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+    if (!png || png.size > 25 * 1024 * 1024) throw Error('This WebP image is too large to prepare for printing.');
+    return new File([png], doc.file.name, { type: 'image/png' });
+  }
+
   async function addFiles(fileList) {
     if (!state.pricing) return;
     if (!state.supportedPaperSizes.length) return showError('No paper sizes are configured for printing.');
@@ -650,9 +669,14 @@
       (settings.color ? p.color : p.bw) && (settings.duplex === '1-sided' || p.duplex));
   }
 
+  function needsGridChoice(doc) {
+    if (doc.project) return PhotoLayout.hasEmptyCells(doc.project) && !doc.project.gridFill;
+    return isImageFile(doc.file) && doc.settings.pagesPerSheet > 1 && !doc.settings.imageGridFill;
+  }
+
   function orderBlocked() {
     return state.checkoutBlocked || Boolean(editingRangeFor) || state.docs.some(doc =>
-      !eligible(doc.settings) || (doc.project && (!doc.project.items[0] || !photoEditor.fits(doc))));
+      needsGridChoice(doc) || !eligible(doc.settings) || (doc.project && (!doc.project.items[0] || !photoEditor.fits(doc))));
   }
 
   function updateCapabilities(data) {
@@ -678,13 +702,6 @@
     return { width: 595.28, height: 841.89 };
   }
 
-  function nupGridClass(pps, orientation) {
-    if (pps === 2) return orientation === 'landscape' ? 'nup-2-landscape' : 'nup-2-portrait';
-    if (pps === 4) return 'nup-4';
-    if (pps === 6) return orientation === 'landscape' ? 'nup-6-landscape' : 'nup-6-portrait';
-    return 'nup-1';
-  }
-
   async function renderSheetInto(doc, sheetIndex, stageEl, maxCellWidth) {
     const token = String(Number(stageEl.dataset.renderToken || '0') + 1);
     stageEl.dataset.renderToken = token;
@@ -704,7 +721,6 @@
       'preview-sheet',
       isLandscape ? 'sheet-landscape' : 'sheet-portrait',
       s.color ? '' : 'is-bw',
-      nupGridClass(s.pagesPerSheet, s.orientation),
     ]
       .filter(Boolean)
       .join(' ');
@@ -715,11 +731,16 @@
 
     if (doc.project) {
       sheet.classList.add('composed-sheet');
-      sheet.append(PhotoLayout.draw(doc.project, paperDim, clampedIdx, Math.max(0.5, maxCellWidth / paperDim.width), s.color));
+      sheet.append(PhotoLayout.draw(doc.project, { width: aspectW, height: aspectH }, clampedIdx, Math.max(0.5, maxCellWidth / aspectW), s.color));
       stageEl.replaceChildren(sheet);
       return;
     }
-    const cells = pageNums.map((pageNum) => {
+    const [columns, rows] = PhotoLayout.grid(s.pagesPerSheet);
+    sheet.style.gridTemplateColumns = `repeat(${isLandscape ? rows : columns}, minmax(0, 1fr))`;
+    sheet.style.gridTemplateRows = `repeat(${isLandscape ? columns : rows}, minmax(0, 1fr))`;
+
+    const visiblePages = !isPdf && s.imageGridFill === 'repeat' ? Array(s.pagesPerSheet).fill(1) : pageNums;
+    const cells = visiblePages.map((pageNum) => {
       const cell = document.createElement('div');
       cell.className = 'nup-cell';
       if (!isPdf) {
@@ -747,7 +768,7 @@
 
     // Pad empty cells in N-up grid for visual sheet accuracy
     const totalSlots = s.pagesPerSheet;
-    for (let i = pageNums.length; i < totalSlots; i++) {
+    for (let i = visiblePages.length; i < totalSlots; i++) {
       const emptyCell = document.createElement('div');
       emptyCell.className = 'nup-cell';
       sheet.appendChild(emptyCell);
@@ -778,12 +799,13 @@
   }
 
   function renderWorkspace() {
-    const hasDocs = state.docs.length > 0;
+    const count = state.docs.length;
+    const hasDocs = count > 0;
+    const countLabel = `${count} ${count === 1 ? 'item' : 'items'}`;
+    if (els.orderItemCount.textContent !== countLabel) els.orderItemCount.textContent = countLabel;
     els.emptyUploadCard.hidden = hasDocs || !machineId;
     els.workspaceSection.hidden = !hasDocs;
     els.stickyFooter.hidden = !hasDocs;
-    els.topUploadBtn.hidden = !machineId || !hasDocs;
-
     if (editingRangeFor !== state.docs[state.activeIndex]) editingRangeFor = null;
     rangeForm.hidden = !editingRangeFor;
     els.btnRangeCustom.setAttribute('aria-expanded', String(Boolean(editingRangeFor)));
@@ -816,8 +838,8 @@
     els.btnColor.disabled = !eligible({...s, color:true, duplex:'1-sided'});
     document.querySelector('#compatibilityNote').textContent = state.noConfiguredSizes ? '' : !eligible(s)
       ? 'No enabled printer is configured for these settings. Choose another paper size, colour or sides.'
-      : !doc.project && els.btn2Sided.disabled ? 'Double-sided printing is unavailable for this paper and colour.' : '';
-    els.btnPortrait.closest('.settings-two-col').hidden = Boolean(doc.project);
+      : doc.project?.kind !== 'id' && els.btn2Sided.disabled ? 'Double-sided printing is unavailable for this paper and colour.' : '';
+    els.btnPortrait.closest('.settings-two-col').hidden = doc.project?.kind === 'id';
     els.moreToggleBtn.hidden = Boolean(doc.project);
     els.morePanel.hidden = Boolean(doc.project) || !state.moreExpanded;
 
@@ -841,9 +863,13 @@
     els.btnPortrait.classList.toggle('active', s.orientation === 'portrait');
     els.btnLandscape.classList.toggle('active', s.orientation === 'landscape');
 
-    els.ppsGroup.querySelectorAll('.seg-btn').forEach((btn) => {
-      btn.classList.toggle('active', Number(btn.dataset.pps) === s.pagesPerSheet);
-    });
+    const standaloneImage = !doc.project && isImageFile(doc.file);
+    document.getElementById('pagesPerSheetOptions').hidden = Boolean(doc.project) || (!standaloneImage && doc.pageCount <= 1);
+    document.getElementById('gridLabel').textContent = standaloneImage
+      ? 'Images per sheet' : s.duplex === '2-sided' ? 'Pages per side' : 'Pages per sheet';
+    document.getElementById('imageFillField').hidden = !standaloneImage || s.pagesPerSheet === 1;
+    document.getElementById('imageGridFill').value = s.imageGridFill || '';
+    els.ppsGroup.value = String(s.pagesPerSheet);
 
     const isAll = !s.pageRange || s.pageRange.toLowerCase() === 'all';
     els.btnRangeAll.classList.toggle('active', isAll && !editingRangeFor);
@@ -874,6 +900,10 @@
     }, 0);
     els.totalPagesLabel.textContent = `${sheets} sheet${sheets === 1 ? '' : 's'} · ${grandPages}`;
     els.totalCostLabel.textContent = formatInr(grandPaise);
+    const needsChoice = state.docs.find(needsGridChoice);
+    const gridChoiceNote = document.getElementById('gridChoiceNote');
+    gridChoiceNote.hidden = !needsChoice;
+    gridChoiceNote.textContent = needsChoice ? `Choose how to fill empty grid spaces for ${needsChoice.file.name}.` : '';
     els.payBtn.disabled = orderBlocked();
     els.payBtn.textContent = `Proceed To Pay`;
   }
@@ -1191,7 +1221,13 @@
     els.machineIdInput.focus();
   });
 
-  els.topUploadBtn.addEventListener('click', () => els.fileInput.click());
+  const openOrderActions = () => els.orderActions.showModal();
+  els.addToOrder.addEventListener('click', openOrderActions);
+  els.dropzone.addEventListener('click', openOrderActions);
+  document.getElementById('printFilesAction').addEventListener('click', () => {
+    els.orderActions.close();
+    els.fileInput.click();
+  });
 
   els.fileInput.addEventListener('change', (e) => {
     if (e.target.files) {
@@ -1200,13 +1236,12 @@
     }
   });
 
-  els.dropzone.addEventListener('click', () => els.fileInput.click());
   els.dropzone.addEventListener('dragover', (e) => {
     e.preventDefault();
     els.dropzone.classList.add('dragover');
   });
-  els.dropzone.addEventListener('dragleave', () => {
-    els.dropzone.classList.remove('dragover');
+  els.dropzone.addEventListener('dragleave', (e) => {
+    if (!els.dropzone.contains(e.relatedTarget)) els.dropzone.classList.remove('dragover');
   });
   els.dropzone.addEventListener('drop', (e) => {
     e.preventDefault();
@@ -1315,14 +1350,19 @@
     els.moreToggleIcon.textContent = state.moreExpanded ? '▴' : '▾';
   });
 
-  els.ppsGroup.querySelectorAll('.seg-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const doc = state.docs[state.activeIndex];
-      if (doc) {
-        doc.settings.pagesPerSheet = Number(btn.dataset.pps) || 1;
-        renderWorkspace();
-      }
-    });
+  els.ppsGroup.replaceChildren(...PhotoLayout.counts.map(count => new Option(`${count} per sheet`, String(count))));
+  document.getElementById('imageGridFill').addEventListener('change', (event) => {
+    const doc = state.docs[state.activeIndex];
+    if (!doc || doc.project || !isImageFile(doc.file)) return;
+    doc.settings.imageGridFill = event.target.value;
+    renderWorkspace();
+  });
+
+  els.ppsGroup.addEventListener('change', () => {
+    const doc = state.docs[state.activeIndex];
+    if (!doc || doc.project) return;
+    doc.settings.pagesPerSheet = Number(els.ppsGroup.value);
+    renderWorkspace();
   });
 
   els.btnRangeAll.addEventListener('click', () => {
@@ -1476,7 +1516,7 @@
     if (!state.docs.length || uploading || orderBlocked()) return;
     uploading = true;
     els.workspaceSection.inert = true;
-    els.topUploadBtn.disabled = true;
+    els.addToOrder.disabled = true;
     showError('');
     els.payBtn.disabled = true;
     els.payBtn.textContent = 'Uploading…';
@@ -1490,7 +1530,7 @@
         JSON.stringify(state.docs.map(d => d.project ? { ...d.settings, photoLayout: true } : d.settings))
       );
       for (const d of state.docs) {
-        form.append('files', d.project ? await PhotoLayout.pdf(d, getPaperDimensions(d.settings.paperSize)) : d.file);
+        form.append('files', await fileForPrint(d));
       }
 
       const res = await fetch('/api/jobs', {
@@ -1502,7 +1542,6 @@
       state.currentJob = data;
       els.workspaceSection.hidden = true;
       els.stickyFooter.hidden = true;
-      els.topUploadBtn.hidden = true;
       els.paymentSection.hidden = false;
 
       if (data.dev_mode) {
@@ -1525,7 +1564,7 @@
     } finally {
       uploading = false;
       els.workspaceSection.inert = false;
-      els.topUploadBtn.disabled = false;
+      els.addToOrder.disabled = false;
     }
   });
 

@@ -265,7 +265,7 @@ export const OwnerModeQueue: React.FC<OwnerModeQueueProps> = ({
             title="Filter by printed documents"
           >
             <span className="dot dot-emerald" />
-            <span className="rush-tab-label">Printed</span>
+            <span className="rush-tab-label">Sent to printer</span>
             <span className="rush-tab-badge">{printedJobs.length}</span>
           </button>
 
@@ -450,7 +450,7 @@ export const OwnerModeQueue: React.FC<OwnerModeQueueProps> = ({
                       ) : isPrinted ? (
                         <span className="job-status-pill status-printed">
                           <CheckCircle2 size={13} />
-                          <span>Printed</span>
+                          <span>Sent to printer</span>
                         </span>
                       ) : isFailed ? (
                         <span className="job-status-pill status-failed">

@@ -330,6 +330,11 @@ export function createApiRouter(
               );
               settings.printReady = true;
             } catch (err) {
+              if (settings.pagesPerSheet > 1) {
+                await fs.rm(jobDir, { recursive: true, force: true });
+                res.status(400).json({ error: 'Could not arrange the pages in this file. Upload a readable PDF or choose 1 page per sheet.' });
+                return;
+              }
               console.error('Failed to generate print-ready PDF, falling back to original:', err);
               printReadyBuffer = f.buffer;
               settings.printReady = false;
@@ -524,10 +529,12 @@ export function createApiRouter(
       return;
     }
 
+    const downloadName = file.settings.photoLayout && !/\.pdf$/i.test(file.originalName)
+      ? `${file.originalName}.pdf` : file.originalName;
     res.setHeader('Content-Type', file.mimeType);
     res.setHeader(
       'Content-Disposition',
-      `attachment; filename="${encodeURIComponent(file.originalName)}"`
+      `attachment; filename="${encodeURIComponent(downloadName)}"`
     );
     res.sendFile(file.storagePath);
   });

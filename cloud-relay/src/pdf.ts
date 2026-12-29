@@ -110,11 +110,12 @@ export function exifOrientationToDegrees(orientation: number): number {
 
 /** Validate composed photo sheets before preserving their physical dimensions. */
 export async function matchesPhotoSheet(buffer: Buffer, settings: FilePrintSettings): Promise<boolean> {
-  if (settings.pagesPerSheet !== 1 || settings.pageRange !== 'all' ||
-      settings.duplex !== '1-sided' || settings.orientation !== 'portrait') return false;
+  if (settings.pagesPerSheet !== 1 || settings.pageRange !== 'all') return false;
   try {
     const pages = (await PDFDocument.load(buffer)).getPages();
-    const size = getPaperDimensions(settings.paperSize);
+    const paper = getPaperDimensions(settings.paperSize);
+    const size = settings.orientation === 'landscape'
+      ? { width: paper.height, height: paper.width } : paper;
     return pages.length > 0 && pages.every(page => {
       const {width, height} = page.getSize();
       return page.getRotation().angle === 0 && Math.abs(width - size.width) < 0.1 &&
@@ -229,6 +230,11 @@ export function normalizePaperSize(raw?: unknown): string {
   return trimmed || 'A4';
 }
 
+const pageGrids: Record<PagesPerSheet, [number, number]> = {
+  1: [1, 1], 2: [1, 2], 3: [1, 3], 4: [2, 2],
+  6: [2, 3], 8: [2, 4], 9: [3, 3], 12: [3, 4],
+};
+
 export function normalizeFileSettings(
   raw: Partial<FilePrintSettings> | undefined,
   fallback: { copies: number; color: boolean; paperSize?: string }
@@ -245,7 +251,7 @@ export function normalizeFileSettings(
     raw?.orientation === 'landscape' ? 'landscape' : 'portrait';
   const rawPps = Number(raw?.pagesPerSheet ?? 1);
   const pagesPerSheet: PagesPerSheet =
-    rawPps === 2 || rawPps === 4 || rawPps === 6 ? rawPps : 1;
+    Object.hasOwn(pageGrids, rawPps) ? rawPps as PagesPerSheet : 1;
   const pageRange =
     typeof raw?.pageRange === 'string' && raw.pageRange.trim()
       ? raw.pageRange.trim()
@@ -262,6 +268,7 @@ export function normalizeFileSettings(
     pageRange,
     paperSize,
     printReady: false,
+    imageGridFill: raw?.imageGridFill === 'blank' || raw?.imageGridFill === 'repeat' ? raw.imageGridFill : undefined,
   };
 }
 
@@ -355,37 +362,16 @@ export async function buildPrintReadyPdf(
       const exifOrient = getJpegExifOrientation(buffer);
       rot = exifOrientationToDegrees(exifOrient);
     }
-    items.push({
-      emb: img,
-      rot,
-      isImage: true,
-    });
+    // Legacy jobs without a fill choice repeat the image.
+    const imageCount = settings.imageGridFill === 'blank' ? 1 : settings.pagesPerSheet;
+    for (let i = 0; i < imageCount; i++) {
+      items.push({ emb: img, rot, isImage: true });
+    }
   }
 
   const pps = settings.pagesPerSheet || 1;
-  let cols = 1;
-  let rows = 1;
-
-  if (pps === 2) {
-    if (isLandscape) {
-      cols = 2;
-      rows = 1;
-    } else {
-      cols = 1;
-      rows = 2;
-    }
-  } else if (pps === 4) {
-    cols = 2;
-    rows = 2;
-  } else if (pps === 6) {
-    if (isLandscape) {
-      cols = 3;
-      rows = 2;
-    } else {
-      cols = 2;
-      rows = 3;
-    }
-  }
+  const [portraitCols, portraitRows] = pageGrids[pps];
+  const [cols, rows] = isLandscape ? [portraitRows, portraitCols] : [portraitCols, portraitRows];
 
   const margin = 18;
   const gap = pps > 1 ? 8 : 0;

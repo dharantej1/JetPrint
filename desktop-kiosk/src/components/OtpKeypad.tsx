@@ -19,6 +19,7 @@ interface OtpKeypadProps {
   onSubmit: () => void;
   status: OtpFeedbackStatus;
   feedbackMessage: string;
+  onDismissFeedback?: () => void;
   simplexLabel?: string;
   onConfirmSimplex?: () => void;
   printedJob?: PrintJob | null;
@@ -32,6 +33,7 @@ export const OtpKeypad: React.FC<OtpKeypadProps> = ({
   onSubmit,
   status,
   feedbackMessage,
+  onDismissFeedback,
   simplexLabel,
   onConfirmSimplex,
   printedJob = null,
@@ -119,6 +121,9 @@ export const OtpKeypad: React.FC<OtpKeypadProps> = ({
         <span>
           {feedbackMessage || "Enter your 6-digit OTP and tap Print"}
         </span>
+        {status === "error" && onDismissFeedback && (
+          <button type="button" className="btn-secondary" onClick={onDismissFeedback}>Dismiss</button>
+        )}
       </div>
 
       {status === "error" && simplexLabel && (
