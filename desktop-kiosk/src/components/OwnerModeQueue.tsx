@@ -516,15 +516,9 @@ export const OwnerModeQueue: React.FC<OwnerModeQueueProps> = ({
                                 jobOverrides[f.fileId] = fileOverrides[k];
                               }
                             }
-                            const firstOverrideKey = Object.keys(fileOverrides).find(
-                              (k) => k.startsWith(`${job.id}_`)
-                            );
-                            const printerOverride = firstOverrideKey
-                              ? fileOverrides[firstOverrideKey]
-                              : undefined;
                             onPrintJob(
                               job,
-                              printerOverride,
+                              undefined,
                               Object.keys(jobOverrides).length > 0 ? jobOverrides : undefined
                             );
                           }}

@@ -708,6 +708,18 @@ impl Database {
         .map_err(|e| format!("Failed to query job by ID: {e}"))
     }
 
+    pub fn begin_confirmed_simplex_print(&self, job: &PrintJob) -> Result<(), String> {
+        let files = serde_json::to_string(&job.files).map_err(|e| e.to_string())?;
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let count = conn.execute(
+            "UPDATE print_jobs SET files_json=?1, status='printing' WHERE id=?2 AND otp=?3
+             AND status='pending' AND (expires_at IS NULL OR expires_at > ?4)",
+            params![files, job.id, job.otp, Utc::now().timestamp_millis()],
+        ).map_err(|e| e.to_string())?;
+        if count != 1 { return Err("Job expired or no longer available".into()); }
+        Ok(())
+    }
+
     pub fn update_job_status(&self, id: &str, status: JobStatus) -> Result<(), String> {
         let printed_at = if status == JobStatus::Printed {
             Some(Utc::now().to_rfc3339())
@@ -1005,6 +1017,27 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].status, JobStatus::Printed);
         assert!(jobs[0].printed_at.is_some());
+    }
+
+    #[test]
+    fn simplex_confirmation_is_persisted_and_cannot_start_the_job_twice() {
+        let db = Database::open_in_memory().unwrap();
+        let mut job = PrintJob {
+            id: "held".into(), otp: "181818".into(), copies: 1, color: false,
+            status: JobStatus::Pending, created_at: Utc::now().to_rfc3339(), printed_at: None,
+            files: vec![JobFile {
+                file_id: "f".into(), filename: "f.pdf".into(), mime_type: "application/pdf".into(),
+                local_path: "f.pdf".into(), pages: 5, assigned_printer: None,
+                settings: Some(crate::models::FilePrintSettings { duplex: "2-sided".into(), ..Default::default() }),
+            }],
+        };
+        db.insert_job(&job).unwrap();
+        job.files[0].settings.as_mut().unwrap().duplex = "1-sided".into();
+        db.begin_confirmed_simplex_print(&job).unwrap();
+        assert!(db.begin_confirmed_simplex_print(&job).is_err());
+        let stored = db.get_job_by_id("held").unwrap().unwrap();
+        assert_eq!(stored.status, JobStatus::Printing);
+        assert_eq!(stored.files[0].settings.as_ref().unwrap().duplex, "1-sided");
     }
 
     #[test]

@@ -17,7 +17,7 @@ import {
   syncActiveJobs,
   toggleFullscreen,
   updateSettings,
-  verifyOtpAndPrint,
+  verifyOtpAndPrint, getSimplexOffer, type SimplexOffer,
   type UpdateCheckResult,
 } from "./api/tauri";
 import { QrPanel } from "./components/QrPanel";
@@ -149,6 +149,7 @@ const KioskApp: React.FC = () => {
   const [kioskState, setKioskState] = useState<KioskState>(FALLBACK_STATE);
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState("");
+  const [queueError, setQueueError] = useState("");
   const [relayStatus, setRelayStatus] = useState<RelayStatus>("connecting");
   const [relayMessage, setRelayMessage] = useState<string | null>(null);
   const [relayAuthError, setRelayAuthError] = useState<string | null>(null);
@@ -166,6 +167,7 @@ const KioskApp: React.FC = () => {
   // OTP entry state
   const [otp, setOtp] = useState("");
   const [otpStatus, setOtpStatus] = useState<OtpFeedbackStatus>("idle");
+  const [simplexOffer, setSimplexOffer] = useState<(SimplexOffer & { otp: string }) | null>(null);
   const [otpMessage, setOtpMessage] = useState("");
   const [printedJob, setPrintedJob] = useState<PrintJob | null>(null);
 
@@ -331,9 +333,10 @@ const KioskApp: React.FC = () => {
     setPrintingJobOtp(job.otp);
 
     try {
+      setQueueError("");
       await printJobDirect(job.id, printer, overrides);
     } catch (err) {
-      console.error("Print execution error:", err);
+      setQueueError(String(err));
     } finally {
       await refreshJobs();
       isPrintingRef.current = false;
@@ -382,7 +385,7 @@ const KioskApp: React.FC = () => {
         try {
           await verifyOtpAndPrint(otp);
         } catch (err) {
-          console.error("Print execution error:", err);
+          setQueueError(String(err));
         } finally {
           await refreshJobs();
           setPrintingJobOtp(null);
@@ -599,13 +602,14 @@ const KioskApp: React.FC = () => {
     }, 2500);
   };
 
-  const handleVerifyAndPrint = useCallback(async () => {
+  const handleVerifyAndPrint = useCallback(async (confirmedJob?: string) => {
     if (otp.length !== 6) return;
     setOtpStatus("verifying");
+    setSimplexOffer(null);
     setOtpMessage("Verifying OTP and sending to printer...");
     setPrintedJob(null);
     try {
-      const res = await verifyOtpAndPrint(otp);
+      const res = await verifyOtpAndPrint(otp, confirmedJob);
       setOtpStatus("success");
       setPrintedJob(res?.job ?? null);
       setOtpMessage(
@@ -621,6 +625,10 @@ const KioskApp: React.FC = () => {
     } catch (err) {
       setOtpStatus("error");
       setPrintedJob(null);
+      if (String(err).startsWith("Job on hold:")) {
+        const offer = await getSimplexOffer(otp).catch(() => null);
+        if (offer) setSimplexOffer({ ...offer, otp });
+      }
       setOtpMessage(
         typeof err === "string"
           ? err
@@ -801,9 +809,9 @@ const KioskApp: React.FC = () => {
         </div>
       </header>
 
-      {loadError && (
+      {(loadError || queueError) && (
         <div className="status-banner error" style={{ maxWidth: "100%" }}>
-          <span>{loadError}</span>
+          <span>{loadError || queueError}</span>
         </div>
       )}
 
@@ -880,7 +888,9 @@ const KioskApp: React.FC = () => {
                   setPrintedJob(null);
                 }
               }}
-              onSubmit={handleVerifyAndPrint}
+              onSubmit={() => void handleVerifyAndPrint()}
+              simplexLabel={simplexOffer?.otp === otp ? `Print the whole order single-sided on ${simplexOffer.sheets} sheets at the same price` : undefined}
+              onConfirmSimplex={() => { if (simplexOffer?.otp === otp) void handleVerifyAndPrint(simplexOffer.jobId); }}
               status={otpStatus}
               feedbackMessage={otpMessage}
               printedJob={printedJob}
@@ -907,7 +917,9 @@ const KioskApp: React.FC = () => {
                 setPrintedJob(null);
               }
             }}
-            onSubmit={handleVerifyAndPrint}
+            onSubmit={() => void handleVerifyAndPrint()}
+              simplexLabel={simplexOffer?.otp === otp ? `Print the whole order single-sided on ${simplexOffer.sheets} sheets at the same price` : undefined}
+              onConfirmSimplex={() => { if (simplexOffer?.otp === otp) void handleVerifyAndPrint(simplexOffer.jobId); }}
             status={otpStatus}
             feedbackMessage={otpMessage}
             printedJob={printedJob}

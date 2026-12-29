@@ -7,7 +7,10 @@ export interface PricingConfig {
   shopName?: string;
 }
 
+export interface PrinterProfile { sizes: string[]; bw: boolean; color: boolean; duplex: boolean }
+
 export interface KioskRecord {
+  printerProfiles?: PrinterProfile[];
   machineId: string;
   authToken: string;
   pricing: PricingConfig;
@@ -51,6 +54,7 @@ export interface FilePrintSettings {
   pageRange: string;
   paperSize?: string;
   printReady?: boolean;
+  photoLayout?: boolean;
 }
 
 export interface JobFileRecord {
@@ -71,6 +75,7 @@ export type JobStatus =
   | 'pending_payment'
   | 'paid'
   | 'dispatched'
+  | 'held'
   | 'printing'
   | 'printed'
   | 'failed'
@@ -125,9 +130,11 @@ export interface PaymentResult {
 /** Kiosk -> Relay: Register a new kiosk (or authenticate an existing one) */
 export type KioskToRelayMessage =
   | PaymentResult
+  | { type: 'simplex_confirmed'; job_id: string }
   | { type: 'payment_captured'; job_id: string; order_id: string; payment_id: string; expires_at: number }
   | {
       type: 'register';
+      printerProfiles?: PrinterProfile[];
       payments_ready?: boolean;
       machine_id?: string;
       pricing?: Partial<PricingConfig>;
@@ -138,6 +145,7 @@ export type KioskToRelayMessage =
     }
   | {
       type: 'auth';
+      printerProfiles?: PrinterProfile[];
       payments_ready?: boolean;
       machine_id: string;
       auth_token?: string;
@@ -159,6 +167,7 @@ export type KioskToRelayMessage =
     }
   | {
       type: 'paper_sizes_update' | 'config_update';
+      printerProfiles?: PrinterProfile[];
       supportedPaperSizes?: string[];
       supported_paper_sizes?: string[];
       supportsColor?: boolean;

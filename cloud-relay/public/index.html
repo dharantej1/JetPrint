@@ -73,6 +73,10 @@
           <span id="colorRateEmptyContainer">Color: <strong id="colorRateEmpty">…</strong>/pg</span>
           <span id="paperSizesEmptyRow">Sizes: <strong id="paperSizesEmpty">A4</strong></span>
         </div>
+        <div class="photo-services">
+          <button class="btn btn-secondary" data-project="collage">Photo collage</button>
+          <button class="btn btn-secondary" data-project="id">ID card copy</button>
+        </div>
         <button class="dropzone" id="dropzone" type="button">
           <span class="dropzone-icon" aria-hidden="true">↑</span>
           <span class="dropzone-title">Select files</span>
@@ -106,6 +110,23 @@
           <div class="doc-config-badges" id="docConfigBadges"></div>
         </div>
 
+        <div class="workspace-controls">
+        <section class="card settings-card" id="photoEditor" hidden>
+          <h2 id="projectHeading"></h2>
+          <div id="photoItems" class="photo-items"></div>
+          <div class="photo-services">
+            <button class="btn btn-secondary" id="addPhotos">Add photos</button>
+            <button class="btn btn-secondary" id="addCardBack">Add back</button>
+          </div>
+          <div class="photo-options">
+            <label>Layout <select id="photoGrid"></select></label>
+            <label id="photoFitLabel">Framing <select id="photoFit"><option value="fit">Fit entire photo</option><option value="fill">Fill cell</option></select></label>
+            <label id="cutLabel"><input type="checkbox" id="cutLines"> Cut lines</label>
+            <label id="idSizeLabel">Card size <select id="idSize"><option>Real size</option><option>Enlarged (115%)</option></select></label>
+          </div>
+          <p class="muted" id="projectNote"></p>
+          <input type="file" id="photoInput" accept="image/jpeg,image/png,image/webp" hidden>
+        </section>
         <!-- Per-Document Settings -->
         <div class="card settings-card">
           <h2>Print settings</h2>
@@ -137,6 +158,7 @@
             </div>
           </div>
 
+          <p class="muted" id="compatibilityNote" role="status"></p>
           <div class="settings-two-col">
             <div class="setting-block">
               <span class="setting-label">Sides (Duplex)</span>
@@ -196,6 +218,11 @@
             </div>
           </div>
         </div>
+        <div class="photo-services">
+          <button class="btn btn-secondary" data-project="collage">Add collage</button>
+          <button class="btn btn-secondary" data-project="id">Add ID card copy</button>
+        </div>
+        </div>
       </section>
 
       <!-- Step 2: Payment (Dev Mode or Waiting for Razorpay) -->
@@ -253,6 +280,20 @@
   </dialog>
 
   <script defer src="/site.js"></script>
+  <dialog id="cropDialog" class="card" aria-labelledby="cropHeading">
+    <h2 id="cropHeading">Edit crop</h2><p role="status" class="muted"></p>
+    <canvas aria-label="Crop preview with four draggable corners"></canvas>
+    <div class="photo-services">
+      <button class="btn btn-secondary" data-auto>Auto edges</button>
+      <button class="btn btn-secondary" data-full>Full photo</button>
+      <button class="btn btn-secondary" data-cancel>Cancel</button>
+      <button class="btn btn-primary" data-apply>Apply crop</button>
+    </div>
+  </dialog>
+  <script src="/vendor/pdf-lib.min.js"></script>
+  <script src="/photo-crop.js"></script>
+  <script src="/photo-layout.js"></script>
+  <script src="/photo-editor.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

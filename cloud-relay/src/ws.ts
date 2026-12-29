@@ -1,3 +1,4 @@
+import { readProfiles } from './capabilities.js';
 import { randomUUID } from 'node:crypto';
 import type { Server as HttpServer } from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -180,6 +181,7 @@ export class KioskWsHub {
         const supported = (msg as any).supportedPaperSizes ?? (msg as any).supported_paper_sizes;
         const supportsColor = (msg as any).supportsColor ?? (msg as any).supports_color;
         const kiosk = this.store.registerKiosk(msg.machine_id, msg.pricing, supported, supportsColor);
+        kiosk.printerProfiles = readProfiles(msg.printerProfiles);
         this.attachSocket(kiosk.machineId, ws);
         this.send(ws, {
           type: 'registered',
@@ -214,6 +216,7 @@ export class KioskWsHub {
           return;
         }
         ws.paymentsReady = msg.payments_ready === true;
+        result.kiosk.printerProfiles = readProfiles(msg.printerProfiles);
         this.attachSocket(result.kiosk.machineId, ws);
         this.send(ws, {
           type: 'auth_ok',
@@ -273,6 +276,9 @@ export class KioskWsHub {
           });
           return;
         }
+        const kiosk = this.store.getKiosk(ws.machineId);
+        if (this.sockets.get(ws.machineId) !== ws) return;
+        if (kiosk && msg.printerProfiles !== undefined) kiosk.printerProfiles = readProfiles(msg.printerProfiles);
         const supported = (msg as any).supportedPaperSizes ?? (msg as any).supported_paper_sizes;
         if (Array.isArray(supported)) {
           this.store.updateSupportedPaperSizes(ws.machineId, supported);
@@ -280,6 +286,15 @@ export class KioskWsHub {
         const supportsColor = (msg as any).supportsColor ?? (msg as any).supports_color;
         if (typeof supportsColor === 'boolean') {
           this.store.updateSupportsColor(ws.machineId, supportsColor);
+        }
+        break;
+      }
+
+      case 'simplex_confirmed': {
+        const job = this.store.getJob(msg.job_id);
+        if (ws.machineId && this.sockets.get(ws.machineId) === ws && job?.machineId === ws.machineId &&
+            ['held', 'dispatched', 'paid'].includes(job.status)) {
+          for (const file of job.files) file.settings.duplex = '1-sided';
         }
         break;
       }
@@ -318,7 +333,7 @@ export class KioskWsHub {
           });
           return;
         }
-        if (['printing', 'printed', 'failed', 'cancelled', 'expired', 'pending_refund', 'refunded'].includes(msg.status)) {
+        if (['held', 'printing', 'printed', 'failed', 'cancelled', 'expired', 'pending_refund', 'refunded'].includes(msg.status)) {
           if (refund && msg.amount_paise !== undefined && msg.amount_paise !== job.amountPaise) return;
           this.store.acknowledgeJob(msg.job_id);
           await this.store.updateJobStatus(msg.job_id, msg.status, msg.error, msg.refund_id);

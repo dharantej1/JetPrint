@@ -1,3 +1,4 @@
+import { canPrint } from '../capabilities.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -10,6 +11,7 @@ import {
   countSelectedPages,
   detectPageCount,
   isSupportedFile,
+  matchesPhotoSheet,
   needsPrintReadyProcessing,
   normalizeFileSettings,
   normalizePaperSize,
@@ -139,6 +141,7 @@ export function createApiRouter(
       pricing: kiosk.pricing,
       dev_mode: config.devMode,
       supportedPaperSizes,
+      printerProfiles: kiosk.printerProfiles,
       supported_paper_sizes: supportedPaperSizes,
       supportsColor,
       supports_color: supportsColor,
@@ -246,7 +249,7 @@ export function createApiRouter(
           req.body?.color === true ||
           req.body?.color === 'true' ||
           req.body?.color === '1';
-        const color = kioskSupportsColor ? rawColor : false;
+        const color = kiosk.printerProfiles || kioskSupportsColor ? rawColor : false;
         const rawPaper = req.body?.paper_size ?? req.body?.paperSize;
         const fallbackPaperSize =
           typeof rawPaper === 'string' && rawPaper.trim()
@@ -289,7 +292,7 @@ export function createApiRouter(
             color,
             paperSize: fallbackPaperSize,
           });
-          if (!kioskSupportsColor) {
+          if (!kioskSupportsColor && !kiosk.printerProfiles) {
             settings.color = false;
           }
           const selectedPages = countSelectedPages(settings.pageRange, pageCount);
@@ -305,9 +308,18 @@ export function createApiRouter(
           amountPaise += fileAmountPaise;
 
           let printReadyBuffer: Buffer = f.buffer;
-          const needsProcessing =
+          if (perFileSettingsRaw[i]?.photoLayout === true) {
+            if (!await matchesPhotoSheet(f.buffer, settings)) {
+              await fs.rm(jobDir, { recursive: true, force: true });
+              res.status(400).json({ error: 'The photo layout does not match the selected paper. Review the sheet before paying.' });
+              return;
+            }
+            settings.printReady = true;
+            settings.photoLayout = true;
+          }
+          const needsProcessing = !settings.printReady && (
             needsPrintReadyProcessing(settings, f.mimetype, f.originalname) ||
-            (await checkPdfNeedsNormalization(f.buffer, f.mimetype, f.originalname, settings));
+            (await checkPdfNeedsNormalization(f.buffer, f.mimetype, f.originalname, settings)));
           if (needsProcessing) {
             try {
               printReadyBuffer = await buildPrintReadyPdf(
@@ -341,6 +353,13 @@ export function createApiRouter(
             storagePath,
             downloadPath: `/api/jobs/${jobId}/files/${fileId}`,
           });
+        }
+
+        const incompatible = fileRecords.find(f => !canPrint(kiosk, f.settings));
+        if (incompatible) {
+          await fs.rm(jobDir, { recursive: true, force: true });
+          res.status(409).json({ error: `No enabled printer is configured for the paper size, colour and sides selected for ${incompatible.originalName}. Review the print settings before paying.` });
+          return;
         }
 
         const createdAt = Date.now();
@@ -451,6 +470,7 @@ export function createApiRouter(
     const hasOtp =
       job.status === 'paid' ||
       job.status === 'dispatched' ||
+      job.status === 'held' ||
       job.status === 'printing' ||
       job.status === 'printed' ||
       job.status === 'failed' ||

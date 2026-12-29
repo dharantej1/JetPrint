@@ -108,6 +108,23 @@ export function exifOrientationToDegrees(orientation: number): number {
   }
 }
 
+/** Validate composed photo sheets before preserving their physical dimensions. */
+export async function matchesPhotoSheet(buffer: Buffer, settings: FilePrintSettings): Promise<boolean> {
+  if (settings.pagesPerSheet !== 1 || settings.pageRange !== 'all' ||
+      settings.duplex !== '1-sided' || settings.orientation !== 'portrait') return false;
+  try {
+    const pages = (await PDFDocument.load(buffer)).getPages();
+    const size = getPaperDimensions(settings.paperSize);
+    return pages.length > 0 && pages.every(page => {
+      const {width, height} = page.getSize();
+      return page.getRotation().angle === 0 && Math.abs(width - size.width) < 0.1 &&
+        Math.abs(height - size.height) < 0.1;
+    });
+  } catch {
+    return false;
+  }
+}
+
 export async function checkPdfNeedsNormalization(
   buffer: Buffer,
   mimeType: string,
@@ -244,7 +261,7 @@ export function normalizeFileSettings(
     pagesPerSheet,
     pageRange,
     paperSize,
-    printReady: Boolean(raw?.printReady),
+    printReady: false,
   };
 }
 

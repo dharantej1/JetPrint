@@ -337,6 +337,8 @@
         return 'Payment confirmed';
       case 'dispatched':
         return 'Sent to kiosk';
+      case 'held':
+        return 'Waiting for a compatible printer';
       case 'printing':
         return 'Printing...';
       case 'printed':
@@ -405,7 +407,7 @@
             </ul>`
           : '';
 
-      const active = ['paid', 'dispatched', 'failed'].includes(entry.status);
+      const active = ['paid', 'dispatched', 'held', 'failed'].includes(entry.status);
       const created = new Date(entry.createdAt).toLocaleString(undefined, {
         dateStyle: 'medium', timeStyle: 'short',
       });
@@ -497,7 +499,8 @@
         if (
           data.otp && Array.isArray(data.files) &&
           data.files.length > 0 &&
-          (!Array.isArray(entry.files) || entry.files.length === 0)
+          (!Array.isArray(entry.files) || entry.files.length !== data.files.length ||
+            data.files.some((f,i) => entry.files[i]?.duplex !== (f.settings?.duplex || '1-sided')))
         ) {
           entry.files = data.files.map((f) => ({
             filename: f.filename || 'Document',
@@ -610,6 +613,7 @@
 
   async function addFiles(fileList) {
     if (!state.pricing) return;
+    if (!state.supportedPaperSizes.length) return showError('No paper sizes are configured for printing.');
     showError('');
     for (const file of Array.from(fileList)) {
       if (state.docs.length >= 10) break;
@@ -622,7 +626,8 @@
         objectUrl: meta.objectUrl,
         settings: {
           copies: 1,
-          color: false,
+          color: !eligible({paperSize:state.supportedPaperSizes[0],color:false,duplex:'1-sided'}) &&
+            eligible({paperSize:state.supportedPaperSizes[0],color:true,duplex:'1-sided'}),
           duplex: '1-sided',
           orientation: meta.isLandscape ? 'landscape' : 'portrait',
           pagesPerSheet: 1,
@@ -636,6 +641,34 @@
     }
     renderWorkspace();
   }
+
+  function eligible(settings) {
+    if (!state.supportedPaperSizes.includes(settings.paperSize)) return false;
+    if (settings.color && !state.supportsColor) return false;
+    if (!state.profiles) return settings.duplex === '1-sided';
+    return state.profiles.some(p => p.sizes.includes(settings.paperSize) &&
+      (settings.color ? p.color : p.bw) && (settings.duplex === '1-sided' || p.duplex));
+  }
+
+  function orderBlocked() {
+    return state.checkoutBlocked || Boolean(editingRangeFor) || state.docs.some(doc =>
+      !eligible(doc.settings) || (doc.project && (!doc.project.items[0] || !photoEditor.fits(doc))));
+  }
+
+  function updateCapabilities(data) {
+    const previous = JSON.stringify([state.profiles,state.supportedPaperSizes,state.supportsColor]);
+    state.profiles = data.printerProfiles;
+    const sizes = data.supportedPaperSizes ?? data.supported_paper_sizes ?? ['A4'];
+    state.supportsColor = (data.supportsColor ?? data.supports_color ?? true) &&
+      (!state.profiles || state.profiles.some(p => p.color && p.sizes.some(size => sizes.includes(size))));
+    state.supportedPaperSizes = sizes.filter(size => !state.profiles ||
+      state.profiles.some(p => p.sizes.includes(size) && (p.bw || (p.color && state.supportsColor))));
+    state.noConfiguredSizes = state.supportedPaperSizes.length === 0;
+    els.paperSizesEmpty.textContent = state.supportedPaperSizes.join(', ') || 'None configured';
+    return previous !== JSON.stringify([state.profiles,state.supportedPaperSizes,state.supportsColor]);
+  }
+
+  const photoEditor = createPhotoEditor(state, renderWorkspace, showError, getPaperDimensions, eligible);
 
   function getPaperDimensions(size) {
     const s = String(size || '').toUpperCase();
@@ -680,6 +713,12 @@
       doc.file.type === 'application/pdf' ||
       doc.file.name.toLowerCase().endsWith('.pdf');
 
+    if (doc.project) {
+      sheet.classList.add('composed-sheet');
+      sheet.append(PhotoLayout.draw(doc.project, paperDim, clampedIdx, Math.max(0.5, maxCellWidth / paperDim.width), s.color));
+      stageEl.replaceChildren(sheet);
+      return;
+    }
     const cells = pageNums.map((pageNum) => {
       const cell = document.createElement('div');
       cell.className = 'nup-cell';
@@ -758,6 +797,7 @@
     }
 
     const doc = state.docs[state.activeIndex];
+    photoEditor.render(doc);
     const totals = computeDocTotals(doc);
 
     els.docCounter.textContent = `${state.activeIndex + 1} / ${state.docs.length}`;
@@ -771,9 +811,15 @@
 
     // Sync settings controls to active doc
     const s = doc.settings;
-    if (state.supportsColor === false) {
-      s.color = false;
-    }
+    els.btn2Sided.disabled = !eligible({...s, duplex:'2-sided'});
+    els.btnBw.disabled = !eligible({...s, color:false, duplex:'1-sided'});
+    els.btnColor.disabled = !eligible({...s, color:true, duplex:'1-sided'});
+    document.querySelector('#compatibilityNote').textContent = state.noConfiguredSizes ? '' : !eligible(s)
+      ? 'No enabled printer is configured for these settings. Choose another paper size, colour or sides.'
+      : !doc.project && els.btn2Sided.disabled ? 'Double-sided printing is unavailable for this paper and colour.' : '';
+    els.btnPortrait.closest('.settings-two-col').hidden = Boolean(doc.project);
+    els.moreToggleBtn.hidden = Boolean(doc.project);
+    els.morePanel.hidden = Boolean(doc.project) || !state.moreExpanded;
 
     renderPaperSizeSelector(doc);
     els.copiesVal.textContent = String(s.copies);
@@ -822,22 +868,19 @@
       grandPages += t.billableSheets;
       grandPaise += t.amountPaise;
     }
-    els.totalPagesLabel.textContent = String(grandPages);
+    const sheets = state.docs.reduce((sum, d) => {
+      const sides = buildSheets(d).totalSheets;
+      return sum + Math.ceil(sides / (d.settings.duplex === '2-sided' ? 2 : 1)) * d.settings.copies;
+    }, 0);
+    els.totalPagesLabel.textContent = `${sheets} sheet${sheets === 1 ? '' : 's'} · ${grandPages}`;
     els.totalCostLabel.textContent = formatInr(grandPaise);
-    els.payBtn.disabled = state.checkoutBlocked || Boolean(editingRangeFor);
+    els.payBtn.disabled = orderBlocked();
     els.payBtn.textContent = `Proceed To Pay`;
   }
 
   function renderPaperSizeSelector(doc) {
     if (!els.paperSizeGroup) return;
-    const sizes =
-      state.supportedPaperSizes && state.supportedPaperSizes.length > 0
-        ? state.supportedPaperSizes
-        : ['A4'];
-
-    if (!doc.settings.paperSize || !sizes.includes(doc.settings.paperSize)) {
-      doc.settings.paperSize = sizes[0];
-    }
+    const sizes = state.supportedPaperSizes;
 
     els.paperSizeGroup.innerHTML = '';
 
@@ -850,7 +893,7 @@
       btn.textContent = size;
       btn.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
 
-      if (sizes.length > 1) {
+      if (!isSelected) {
         btn.addEventListener('click', () => {
           if (doc.settings.paperSize !== size) {
             doc.settings.paperSize = size;
@@ -900,14 +943,16 @@
     const blocked = !dev_mode && (!online || !payments_ready);
     if (blocked !== state.checkoutBlocked) {
       state.checkoutBlocked = blocked;
-      els.payBtn.disabled = blocked || Boolean(editingRangeFor);
+      els.payBtn.disabled = orderBlocked();
     }
     els.kioskStatus.textContent = online ? 'Online' : 'Offline';
     els.kioskStatus.className = online ? 'status-pill online' : 'status-pill offline';
-    els.kioskOfflineBanner.hidden = !blocked;
-    els.kioskOfflineBanner.textContent = online
-      ? 'Payments are not configured. Please contact the kiosk owner.'
-      : 'This kiosk is offline. Wait for it to reconnect before paying.';
+    els.kioskOfflineBanner.hidden = !blocked && !state.noConfiguredSizes;
+    els.kioskOfflineBanner.textContent = !online
+      ? 'This kiosk is offline. Wait for it to reconnect before paying.'
+      : state.noConfiguredSizes
+        ? 'The kiosk owner needs to enable a printer and a matching paper size before checkout.'
+        : 'Payments are not configured. Please contact the kiosk owner.';
   }
 
   function fetchMachineInfo() {
@@ -921,7 +966,11 @@
     try {
       const response = await fetchMachineInfo();
       const data = await readJsonResponse(response, 'Status unavailable');
-      if (version === lookupVersion) displayConnection(data);
+      if (version === lookupVersion) {
+        const changed = updateCapabilities(data);
+        displayConnection(data);
+        if (changed && !state.currentJob && !uploading) renderWorkspace();
+      }
     } catch {
       if (version === lookupVersion) {
         els.kioskStatus.textContent = 'Status unavailable';
@@ -981,16 +1030,7 @@
       const data = await readJsonResponse(res, 'Relay unavailable');
       if (version !== lookupVersion) return;
       state.pricing = data.pricing;
-      state.supportsColor = data.supportsColor ?? data.supports_color ?? true;
-      const sizes = data.supportedPaperSizes || data.supported_paper_sizes;
-      if (Array.isArray(sizes) && sizes.length > 0) {
-        state.supportedPaperSizes = sizes;
-      } else {
-        state.supportedPaperSizes = ['A4'];
-      }
-      if (els.paperSizesEmpty) {
-        els.paperSizesEmpty.textContent = state.supportedPaperSizes.join(', ');
-      }
+      updateCapabilities(data);
       els.shopName.textContent = data.pricing.shopName || `Kiosk ${machineId}`;
       els.bwRateEmpty.textContent = formatInr(data.pricing.bwPerPagePaise);
       els.colorRateEmpty.textContent = formatInr(data.pricing.colorPerPagePaise);
@@ -1192,7 +1232,7 @@
 
   els.deleteDocBtn.addEventListener('click', () => {
     const removed = state.docs.splice(state.activeIndex, 1)[0];
-    if (removed) URL.revokeObjectURL(removed.objectUrl);
+    if (removed?.objectUrl) URL.revokeObjectURL(removed.objectUrl);
     if (state.activeIndex >= state.docs.length && state.activeIndex > 0) {
       state.activeIndex -= 1;
     }
@@ -1430,28 +1470,27 @@
     }
   });
 
+  let uploading = false;
   // Payment events
   els.payBtn.addEventListener('click', async () => {
-    if (state.docs.length === 0) return;
+    if (!state.docs.length || uploading || orderBlocked()) return;
+    uploading = true;
+    els.workspaceSection.inert = true;
+    els.topUploadBtn.disabled = true;
     showError('');
     els.payBtn.disabled = true;
     els.payBtn.textContent = 'Uploading…';
 
     try {
-      if (state.supportsColor === false) {
-        state.docs.forEach((d) => {
-          if (d.settings) d.settings.color = false;
-        });
-      }
       const form = new FormData();
       form.append('machine_id', machineId);
       form.append('paper_size', state.docs[0]?.settings?.paperSize || 'A4');
       form.append(
         'per_file_settings',
-        JSON.stringify(state.docs.map((d) => d.settings))
+        JSON.stringify(state.docs.map(d => d.project ? { ...d.settings, photoLayout: true } : d.settings))
       );
       for (const d of state.docs) {
-        form.append('files', d.file);
+        form.append('files', d.project ? await PhotoLayout.pdf(d, getPaperDimensions(d.settings.paperSize)) : d.file);
       }
 
       const res = await fetch('/api/jobs', {
@@ -1483,6 +1522,10 @@
       els.paymentSection.hidden = true;
       showError(err instanceof Error ? err.message : 'Upload failed');
       renderWorkspace();
+    } finally {
+      uploading = false;
+      els.workspaceSection.inert = false;
+      els.topUploadBtn.disabled = false;
     }
   });
 

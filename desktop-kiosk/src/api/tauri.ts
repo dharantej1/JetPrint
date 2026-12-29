@@ -99,8 +99,14 @@ export async function printJobDirect(
   });
 }
 
-export async function verifyOtpAndPrint(otp: string): Promise<PrintResult> {
-  return invoke<PrintResult>("verify_otp_and_print", { otp });
+export interface SimplexOffer { jobId: string; sheets: number }
+
+export function getSimplexOffer(otp: string) {
+  return invoke<SimplexOffer | null>("simplex_offer", { otp });
+}
+
+export async function verifyOtpAndPrint(otp: string, confirmedSimplexJob?: string): Promise<PrintResult> {
+  return invoke<PrintResult>("verify_otp_and_print", { otp, confirmedSimplexJob });
 }
 
 export async function syncActiveJobs(): Promise<number> {

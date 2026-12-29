@@ -99,6 +99,11 @@ impl RelayHandle {
         }
     }
 
+    pub fn send_simplex_confirmation(&self, job_id: &str) {
+        let msg = serde_json::json!({"type":"simplex_confirmed","job_id":job_id});
+        let _ = self.outgoing_tx.send(msg.to_string());
+    }
+
     /// Queues a `job_ack` WebSocket message to the Cloud Relay.
     pub fn send_job_ack(&self, job_id: &str) {
         let msg = OutgoingWsMessage::JobAck {
@@ -308,6 +313,18 @@ pub fn build_ws_url(relay_url: &str) -> String {
     format!("{ws_base}/ws")
 }
 
+fn printer_profiles(db: &crate::db::Database, sizes: &[String]) -> serde_json::Value {
+    use crate::printer::{printer_matches_color, printer_matches_paper_size, supports_duplex};
+    let configured = db.get_configured_printers().unwrap_or_default();
+    // The storefront advertises the owner's settings. Queue health is checked at release.
+    let profiles: Vec<_> = configured.iter().filter(|p| p.enabled).map(|p| {
+        let paper: Vec<_> = sizes.iter().filter(|s| printer_matches_paper_size(p, s)).collect();
+        serde_json::json!({"sizes": paper, "bw": printer_matches_color(p, false),
+            "color": printer_matches_color(p, true), "duplex": supports_duplex(p)})
+    }).collect();
+    serde_json::json!(profiles)
+}
+
 /// Spawns the background WebSocket relay loop that stays connected and reconnects on demand.
 pub fn spawn_relay_loop(app: AppHandle, storage: SharedStorage, relay: RelayHandle, logger: AppLogger) {
     tauri::async_runtime::spawn(async move {
@@ -377,7 +394,9 @@ pub fn spawn_relay_loop(app: AppHandle, storage: SharedStorage, relay: RelayHand
                             supports_color: config.supports_color,
                         },
                     };
-                    if let Ok(json) = serde_json::to_string(&initial_msg) {
+                    if let Ok(mut message) = serde_json::to_value(&initial_msg) {
+                        message["printerProfiles"] = printer_profiles(&db, &config.supported_paper_sizes);
+                        let json = message.to_string();
                         if write.send(Message::Text(json.into())).await.is_err() {
                             set_status(
                                 &app,
@@ -426,6 +445,9 @@ pub fn spawn_relay_loop(app: AppHandle, storage: SharedStorage, relay: RelayHand
                                 }
                             }
                             _ = heartbeat.tick() => {
+                                let profiles = printer_profiles(&db, &config.supported_paper_sizes);
+                                let update = serde_json::json!({"type":"config_update","printerProfiles":profiles});
+                                if write.send(Message::Text(update.to_string().into())).await.is_err() { break; }
                                 if let Ok(json) = serde_json::to_string(&OutgoingWsMessage::Ping) {
                                     if write.send(Message::Text(json.into())).await.is_err() {
                                         break;
@@ -980,6 +1002,24 @@ pub async fn sync_active_jobs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn advertises_enabled_printer_settings_without_a_system_queue() {
+        use crate::models::{ConfiguredPrinter, PrinterPoolType};
+        let db = crate::db::Database::open_in_memory().unwrap();
+        let printer = ConfiguredPrinter {
+            id: "saved".into(), name: "Configured but disconnected".into(), nickname: None,
+            enabled: true, pool: PrinterPoolType::Bw, is_default: false,
+            capabilities: vec!["B&W".into(), "Legal".into(), "Duplex".into()],
+        };
+        let disabled = ConfiguredPrinter {
+            id: "disabled".into(), name: "Disabled colour printer".into(),
+            enabled: false, capabilities: vec!["Color".into(), "A4".into()], ..printer.clone()
+        };
+        db.save_configured_printers(&[printer, disabled]).unwrap();
+        assert_eq!(printer_profiles(&db, &["Legal".into(), "A4".into()]),
+            serde_json::json!([{"sizes":["Legal"],"bw":true,"color":false,"duplex":true}]));
+    }
 
     #[test]
     fn builds_ws_url_from_http_and_https() {

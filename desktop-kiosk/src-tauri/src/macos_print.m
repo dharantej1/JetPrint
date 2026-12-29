@@ -1,5 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #import <PDFKit/PDFKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 
 int macos_print_pdf(
     const char *printer_name,
@@ -62,14 +63,15 @@ int macos_print_pdf(
         [printInfo setHorizontallyCentered:YES];
         [printInfo setVerticallyCentered:YES];
         
-        if (is_duplex) {
-            [dict setObject:@(2) forKey:@"NSPrintDuplex"];
-        } else {
-            [dict setObject:@(1) forKey:@"NSPrintDuplex"];
-        }
-        
+        PMDuplexMode mode = is_duplex ? (is_landscape ? kPMDuplexTumble : kPMDuplexNoTumble) : kPMDuplexNone;
+        if (PMSetDuplex((PMPrintSettings)[printInfo PMPrintSettings], mode) != noErr) return -6;
+        [printInfo updateFromPMPrintSettings];
+
+        NSSize pageSize = [[doc pageAtIndex:0] boundsForBox:kPDFDisplayBoxMediaBox].size;
+        NSSize paperSize = [printInfo paperSize];
+        BOOL sameSize = fabs(pageSize.width - paperSize.width) < 1 && fabs(pageSize.height - paperSize.height) < 1;
         NSPrintOperation *op = [doc printOperationForPrintInfo:printInfo 
-                                                   scalingMode:kPDFPrintPageScaleToFit 
+                                                   scalingMode:(sameSize ? kPDFPrintPageScaleNone : kPDFPrintPageScaleToFit)
                                                     autoRotate:NO];
         if (!op) {
             return -4;

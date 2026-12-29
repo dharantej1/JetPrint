@@ -300,12 +300,62 @@ describe('JetPrint Cloud Relay', () => {
     ws.close();
   });
 
+  it('preserves the size of a composed sheet and rejects a mismatched layout', async () => {
+    const ws = await connectWs(wsUrl);
+    ws.send(JSON.stringify({type:'register',machine_id:'photo-layout',supportedPaperSizes:['Legal','Letter']}));
+    await nextMessage(ws);
+    const layout = await PDFDocument.create();
+    layout.addPage([612,1008]);
+    const bytes = await layout.save();
+    async function submit(paperSize: string) {
+      const form = new FormData();
+      form.append('machine_id','photo-layout');
+      form.append('per_file_settings',JSON.stringify([{paperSize,photoLayout:true}]));
+      form.append('files',new Blob([new Uint8Array(bytes)],{type:'application/pdf'}),'ID card copy.pdf');
+      return fetch(baseUrl+'/api/jobs',{method:'POST',body:form});
+    }
+    expect((await submit('Letter')).status).toBe(400);
+    const response = await submit('Legal');
+    expect(response.status).toBe(201);
+    const job = server.store.getJob((await response.json() as {job_id:string}).job_id)!;
+    expect(job.files[0].settings.printReady).toBe(true);
+    expect(await fs.readFile(job.files[0].storagePath)).toEqual(Buffer.from(bytes));
+    ws.close();
+  });
+
+  it('rejects incompatible combinations before issuing an order and uses fresh profiles', async () => {
+    const ws = await connectWs(wsUrl);
+    const printerProfiles = [
+      { sizes: ['Legal'], color: true, bw: true, duplex: false },
+      { sizes: ['A3'], color: false, bw: true, duplex: true },
+    ];
+    ws.send(JSON.stringify({ type: 'register', machine_id: 'mixed', supportedPaperSizes: ['Legal','A3'], printerProfiles }));
+    await nextMessage(ws);
+    const pdf = await makeTestPdf(2);
+    async function submit(size: string, color: boolean, duplex: string) {
+      const form = new FormData();
+      form.append('machine_id','mixed');
+      form.append('per_file_settings', JSON.stringify([{paperSize:size,color,duplex}]));
+      form.append('files', new Blob([new Uint8Array(pdf)], {type:'application/pdf'}), 'test.pdf');
+      return fetch(baseUrl+'/api/jobs', {method:'POST',body:form});
+    }
+    expect((await submit('Legal',true,'2-sided')).status).toBe(409);
+    expect((await submit('A3',true,'2-sided')).status).toBe(409);
+    expect((await submit('A3',false,'2-sided')).status).toBe(201);
+    ws.send(JSON.stringify({type:'config_update',printerProfiles:[]}));
+    ws.send(JSON.stringify({type:'ping'}));
+    await nextMessage(ws);
+    expect((await submit('Legal',false,'1-sided')).status).toBe(409);
+    ws.close();
+  });
+
   it('calculates per-file settings pricing, dispatches per-file settings, and handles job_status_update', async () => {
     const ws = await connectWs(wsUrl);
     ws.send(
       JSON.stringify({
         type: 'register',
         machine_id: 'qwik-kiosk',
+        printerProfiles: [{ sizes: ['A4'], bw: true, color: true, duplex: true }],
         pricing: { bwPerPagePaise: 200, colorPerPagePaise: 1000 },
       })
     );

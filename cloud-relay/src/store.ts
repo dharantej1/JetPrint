@@ -299,7 +299,7 @@ export class RelayStore {
     if (!clean) return undefined;
     const now = Date.now();
     const canRelease = (job: PrintJobRecord) =>
-      job.otp === clean && ['paid', 'dispatched', 'failed'].includes(job.status) &&
+      job.otp === clean && ['paid', 'dispatched', 'held', 'failed'].includes(job.status) &&
       (!job.expiresAt || job.expiresAt > now);
     const jobId = this.otpToJob.get(clean);
     if (jobId) {
@@ -483,7 +483,7 @@ export class RelayStore {
         continue;
       }
       if (now < (job.expiresAt ?? job.createdAt + this.config.fileTtlMs)) continue;
-      if (['pending_payment', 'paid', 'dispatched'].includes(job.status)) job.status = 'expired';
+      if (['pending_payment', 'paid', 'dispatched', 'held'].includes(job.status)) job.status = 'expired';
       await this.removeUpload(job, now);
       cleaned++;
     }
