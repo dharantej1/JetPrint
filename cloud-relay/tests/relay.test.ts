@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { PDFDocument } from 'pdf-lib';
+import { decodePDFRawStream, PDFArray, PDFDocument, PDFRawStream } from 'pdf-lib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import { receiptId } from '../src/receipts.js';
@@ -300,12 +300,149 @@ describe('JetPrint Cloud Relay', () => {
     ws.close();
   });
 
+  it('leaves or repeats a standalone image in its grid and charges per printed face', async () => {
+    const ws = await connectWs(wsUrl);
+    ws.send(JSON.stringify({ type: 'register', machine_id: 'image-grid', pricing: { bwPerPagePaise: 200 } }));
+    await nextMessage(ws);
+    const image = new Uint8Array(await fs.readFile(new URL('../public/jetprint.png', import.meta.url)));
+    for (const [imageGridFill, imageCount] of [['blank', 1], ['repeat', 4]] as const) {
+      const form = new FormData();
+      form.append('machine_id', 'image-grid');
+      form.append('per_file_settings', JSON.stringify([{ pagesPerSheet: 4, copies: 2, imageGridFill }]));
+      form.append('files', new Blob([image], { type: 'image/png' }), 'image.png');
+      const response = await fetch(baseUrl + '/api/jobs', { method: 'POST', body: form });
+      expect(response.status).toBe(201);
+      const { job_id } = await response.json() as { job_id: string };
+      const job = server.store.getJob(job_id)!;
+      expect(job.amountPaise).toBe(400);
+      const pdf = await PDFDocument.load(await fs.readFile(job.files[0].storagePath));
+      expect(pdf.getPageCount()).toBe(1);
+      const contents = pdf.getPage(0).node.Contents() as PDFArray;
+      const commands = decodePDFRawStream(contents.lookup(0, PDFRawStream)).decode();
+      expect(Buffer.from(commands).toString().match(/ Do\b/g)).toHaveLength(imageCount);
+    }
+    ws.close();
+  });
+
+  it('prices and composes PDF grids with the additional pages-per-sheet options', async () => {
+    const ws = await connectWs(wsUrl);
+    ws.send(JSON.stringify({
+      type: 'register', machine_id: 'pdf-grids', pricing: { bwPerPagePaise: 200 },
+    }));
+    await nextMessage(ws);
+    const bytes = new Uint8Array(await makeTestPdf(13));
+
+    for (const pagesPerSheet of [3, 8, 9, 12]) {
+      const form = new FormData();
+      form.append('machine_id', 'pdf-grids');
+      form.append('per_file_settings', JSON.stringify([{ pagesPerSheet, orientation: 'landscape', copies: 2 }]));
+      form.append('files', new Blob([bytes], { type: 'application/pdf' }), 'document.pdf');
+      const response = await fetch(baseUrl + '/api/jobs', { method: 'POST', body: form });
+      expect(response.status).toBe(201);
+      const { job_id } = await response.json() as { job_id: string };
+      const job = server.store.getJob(job_id)!;
+      const file = job.files[0];
+      const sheets = Math.ceil(13 / pagesPerSheet);
+      expect(file.settings).toMatchObject({ printReady: true, pagesPerSheet });
+      expect(job.amountPaise).toBe(sheets * 2 * 200);
+      const pdf = await PDFDocument.load(await fs.readFile(file.storagePath));
+      expect(pdf.getPageCount()).toBe(sheets);
+    }
+    ws.close();
+  });
+
+  it('preserves landscape collage faces and validates duplex against kiosk profiles', async () => {
+    const ws = await connectWs(wsUrl);
+    ws.send(JSON.stringify({
+      type: 'register', machine_id: 'collage-duplex', supportedPaperSizes: ['A4', 'Legal'],
+      printerProfiles: [
+        { sizes: ['A4'], bw: true, duplex: false },
+        { sizes: ['Legal'], bw: true, duplex: true },
+      ],
+    }));
+    await nextMessage(ws);
+    async function submit(paperSize: string, width: number, height: number) {
+      const layout = await PDFDocument.create();
+      layout.addPage([width, height]);
+      layout.addPage([width, height]);
+      const bytes = await layout.save();
+      const form = new FormData();
+      form.append('machine_id', 'collage-duplex');
+      form.append('per_file_settings', JSON.stringify([{
+        paperSize, photoLayout: true, orientation: 'landscape', duplex: '2-sided',
+      }]));
+      form.append('files', new Blob([new Uint8Array(bytes)], { type: 'application/pdf' }), 'Photo collage');
+      return fetch(baseUrl + '/api/jobs', { method: 'POST', body: form });
+    }
+    expect((await submit('A4', 841.89, 595.28)).status).toBe(409);
+    const response = await submit('Legal', 1008, 612);
+    expect(response.status).toBe(201);
+    const { job_id } = await response.json() as { job_id: string };
+    const file = server.store.getJob(job_id)!.files[0];
+    expect(file.settings).toMatchObject({ printReady: true, orientation: 'landscape', duplex: '2-sided' });
+    const pdf = await PDFDocument.load(await fs.readFile(file.storagePath));
+    expect(pdf.getPages().map(page => page.getSize())).toEqual([
+      { width: 1008, height: 612 }, { width: 1008, height: 612 },
+    ]);
+    ws.close();
+  });
+
+  it('preserves the size of a composed sheet and rejects a mismatched layout', async () => {
+    const ws = await connectWs(wsUrl);
+    ws.send(JSON.stringify({type:'register',machine_id:'photo-layout',supportedPaperSizes:['Legal','Letter']}));
+    await nextMessage(ws);
+    const layout = await PDFDocument.create();
+    layout.addPage([612,1008]);
+    const bytes = await layout.save();
+    async function submit(paperSize: string) {
+      const form = new FormData();
+      form.append('machine_id','photo-layout');
+      form.append('per_file_settings',JSON.stringify([{paperSize,photoLayout:true}]));
+      form.append('files',new Blob([new Uint8Array(bytes)],{type:'application/pdf'}),'ID card copy.pdf');
+      return fetch(baseUrl+'/api/jobs',{method:'POST',body:form});
+    }
+    expect((await submit('Letter')).status).toBe(400);
+    const response = await submit('Legal');
+    expect(response.status).toBe(201);
+    const job = server.store.getJob((await response.json() as {job_id:string}).job_id)!;
+    expect(job.files[0].settings.printReady).toBe(true);
+    expect(await fs.readFile(job.files[0].storagePath)).toEqual(Buffer.from(bytes));
+    ws.close();
+  });
+
+  it('rejects incompatible combinations before issuing an order and uses fresh profiles', async () => {
+    const ws = await connectWs(wsUrl);
+    const printerProfiles = [
+      { sizes: ['Legal'], color: true, bw: true, duplex: false },
+      { sizes: ['A3'], color: false, bw: true, duplex: true },
+    ];
+    ws.send(JSON.stringify({ type: 'register', machine_id: 'mixed', supportedPaperSizes: ['Legal','A3'], printerProfiles }));
+    await nextMessage(ws);
+    const pdf = await makeTestPdf(2);
+    async function submit(size: string, color: boolean, duplex: string) {
+      const form = new FormData();
+      form.append('machine_id','mixed');
+      form.append('per_file_settings', JSON.stringify([{paperSize:size,color,duplex}]));
+      form.append('files', new Blob([new Uint8Array(pdf)], {type:'application/pdf'}), 'test.pdf');
+      return fetch(baseUrl+'/api/jobs', {method:'POST',body:form});
+    }
+    expect((await submit('Legal',true,'2-sided')).status).toBe(409);
+    expect((await submit('A3',true,'2-sided')).status).toBe(409);
+    expect((await submit('A3',false,'2-sided')).status).toBe(201);
+    ws.send(JSON.stringify({type:'config_update',printerProfiles:[]}));
+    ws.send(JSON.stringify({type:'ping'}));
+    await nextMessage(ws);
+    expect((await submit('Legal',false,'1-sided')).status).toBe(409);
+    ws.close();
+  });
+
   it('calculates per-file settings pricing, dispatches per-file settings, and handles job_status_update', async () => {
     const ws = await connectWs(wsUrl);
     ws.send(
       JSON.stringify({
         type: 'register',
         machine_id: 'qwik-kiosk',
+        printerProfiles: [{ sizes: ['A4'], bw: true, color: true, duplex: true }],
         pricing: { bwPerPagePaise: 200, colorPerPagePaise: 1000 },
       })
     );

@@ -91,6 +91,10 @@ export function createRelayServer(
     res.type('html').send(withMachine(uploadHtml, req.query.machine_id));
   });
 
+  app.get('/vendor/pdf-lib.min.js', (_req, res) => {
+    res.sendFile(path.resolve(__dirname, '../node_modules/pdf-lib/dist/pdf-lib.min.js'));
+  });
+
   app.use(express.static(PUBLIC_DIR, { index: false }));
 
   const start = async (): Promise<number> => {

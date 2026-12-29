@@ -54,13 +54,19 @@ Cloud Relay includes an automated pre-flight analysis and document normalization
 
 - **JPEG EXIF Auto-Rotation (`getJpegExifOrientation`)**: Parses embedded EXIF metadata tags (1, 3, 6, 8) in camera and mobile photo uploads, mapping rotations to degrees (`exifOrientationToDegrees`) and orienting images upright before PDF conversion.
 - **Client & Server-Side Aspect Ratio Detection**: Inspects PDF viewports (PDF.js in `public/app.js` and `pdf-lib` in `src/pdf.ts`) and image natural dimensions to automatically set page orientation (`portrait` vs `landscape`).
-- **PDF Normalization & Print-Ready Composing (`buildPrintReadyPdf`)**: When documents have rotated pages, landscape aspect ratios, or non-standard media boxes, Cloud Relay normalizes them into standard PDF containers tagged `print_ready: true`. Kiosk print spoolers can then output these files directly without trigger-happy printer driver auto-rotation or margin clipping.
+- **PDF Normalization & Print-Ready Composing (`buildPrintReadyPdf`)**: When documents have rotated pages, landscape aspect ratios, or non-standard media boxes, Cloud Relay normalizes them into standard PDF containers tagged `printReady: true`. The kiosk uses that flag to avoid applying the document layout a second time.
+
+## Photo layouts and printer capabilities
+
+- Photo Collage and ID Card Copy produce PDFs in the browser. The relay validates the selected paper dimensions and orientation for uploads tagged `photoLayout: true`, then preserves the composed layout. Standalone images can set `imageGridFill` to `blank` or `repeat`.
+- Kiosks advertise enabled queues as `printerProfiles` entries containing `sizes`, `bw`, `color`, and `duplex`. Profiles are sent on registration, authentication, and `config_update`. The machine info endpoint exposes them to the workspace.
+- Job creation checks every file against the owner’s settings and returns HTTP 409 for an incompatible combination before creating a payment order. The desktop kiosk checks again when releasing the job. The relay displays a `held` status if the kiosk cannot submit it. A `simplex_confirmed` message records an approved switch to single-sided without changing the paid amount.
 
 ## HTTP Endpoints
 
 - `GET /upload?machine_id=<id>` — Mobile-responsive upload & UPI payment UI
 - `GET /api/health` — Health & mode check
-- `GET /api/machines/:machineId` — Kiosk online status & pricing (`bwPerPagePaise`, `colorPerPagePaise`, `shopName`, `supportedPaperSizes`)
+- `GET /api/machines/:machineId` — Kiosk online status & pricing (`bwPerPagePaise`, `colorPerPagePaise`, `shopName`, `supportedPaperSizes`, `printerProfiles`)
 - `GET /api/machines/:machineId/active-jobs` — Active jobs synchronization; returns all unprinted/unacknowledged jobs for the machine (requires `Authorization: Bearer <auth_token>` or `?token=<auth_token>`)
 - `GET /api/jobs/by-otp/:otp` — On-demand OTP lookup fallback returning job metadata and download URLs (requires `Authorization: Bearer <auth_token>` matching the job's assigned kiosk)
 - `POST /api/jobs` — Multipart upload (`files`, `machine_id`, `copies`, `color`), PDF page count detection, cost calculation, Razorpay/Dev order creation
@@ -123,7 +129,7 @@ To ensure print jobs paid while the desktop app is closed or offline are never l
 - **Payment Result**: `{ "type": "payment_result", "request_id": string, "job_id": string, "order_id"?: string, "key_id"?: string, "expires_at"?: number, "error"?: string }`
 - **Payment Captured**: `{ "type": "payment_captured", "job_id": string, "order_id": string, "payment_id": string, "expires_at": number }`
 - **Job Ack**: `{ "type": "job_ack", "job_id": "job_..." }`
-- **Job Status Update**: `{ "type": "job_status_update", "job_id": "job_...", "status": "printing" | "printed" | "failed" | "cancelled" | "expired" | "pending_refund" | "refunded", "amount_paise"?: number, "refund_id"?: string, "error"?: string }`
+- **Job Status Update**: `{ "type": "job_status_update", "job_id": "job_...", "status": "held" | "printing" | "printed" | "failed" | "cancelled" | "expired" | "pending_refund" | "refunded", "amount_paise"?: number, "refund_id"?: string, "error"?: string }`
 - **Ping**: `{ "type": "ping" }`
 
 ### Relay -> Kiosk Messages
@@ -156,8 +162,8 @@ To ensure print jobs paid while the desktop app is closed or offline are never l
           "orientation": "portrait",
           "pages_per_sheet": 1,
           "page_range": "all",
-          "print_ready": true,
-          "paper_size": "A4"
+          "printReady": true,
+          "paperSize": "A4"
         }
       }
     ],

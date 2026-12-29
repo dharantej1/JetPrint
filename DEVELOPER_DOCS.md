@@ -43,7 +43,7 @@ Tauri v2 Desktop Kiosk (desktop-kiosk/src-tauri/)
   ▼
 Kiosk UI & Print Engines (desktop-kiosk/src/ + printer.rs + macos_print.m)
      11. Self-Service OTP keypad (with on-demand GET /api/jobs/by-otp/:otp fallback) OR Owner Mode Queue
-     12. Dispatches to native macOS PDFKit (Apple) or sanitized CUPS / WinSpool spooler
+     12. Submits to the compatible macOS, CUPS, or Windows print queue
 ```
 
 ---
@@ -83,7 +83,16 @@ The relay removes expired and refunded uploads and clears their OTPs. It stores 
 - **`getJpegExifOrientation(buffer)`**: Binary parser for JPEG APP1 markers extracting EXIF Tag `0x0112` (Orientation).
 - **`exifOrientationToDegrees(orientation)`**: Converts EXIF tags (3 -> 180°, 6 -> 270° in PDF coordinates, 8 -> 90°) to compensate for camera rotation.
 - **`checkPdfNeedsNormalization(buffer, mime, name, settings)`**: Detects whether a document contains non-standard page rotations, landscape viewports, or custom sheet sizes.
-- **`buildPrintReadyPdf(buffer, mime, name, settings)`**: Pre-rotates pages and embeds raster images into a normalized PDF document with standardized media boxes, marked with `print_ready: true`.
+- **`buildPrintReadyPdf(buffer, mime, name, settings)`**: Pre-rotates pages and embeds raster images into a normalized PDF document with standardized media boxes, marked with `printReady: true` in the wire payload.
+
+Photo Collage and ID Card Copy use browser composition in `public/photo-layout.js` for the preview and PDF. They upload with `photoLayout: true`. The relay checks media boxes and orientation against the requested paper before marking the file `printReady`. For standalone image grids, `imageGridFill` determines whether the relay repeats the source image or leaves unused cells blank. Billing counts printed faces per copy.
+
+### Printer capability sync and release
+
+- The kiosk sends `printerProfiles` on `register`, `auth`, and `config_update`. Each owner-enabled queue contributes `sizes`, `bw`, `color`, and `duplex`. These describe the owner configuration independently of device connectivity.
+- `POST /api/jobs` checks each file against the kiosk profiles before creating a payment order. The kiosk revalidates current settings and queue eligibility for all files before submitting the first one.
+- If release cannot proceed, the kiosk retains the order and reports `held` to the relay. The OTP screen can offer a compatible single-sided layout with a revised sheet count. On confirmation, the kiosk persists the changed sides before submission and sends `simplex_confirmed` to update the relay. Previously paid amounts are retained.
+- The wire status `printed` records successful OS queue submission. The interface displays **Sent to printer** because physical completion is outside this signal.
 
 ### HTTP Endpoints (`cloud-relay/src/routes/api.ts` & `app.ts`)
 
@@ -91,7 +100,7 @@ The relay removes expired and refunded uploads and clears their OTPs. It stores 
 |---|---|
 | `GET /upload?machine_id=<id>` | Serves the mobile upload & UPI checkout web app (`cloud-relay/public/`). |
 | `GET /api/health` | Health check and current payment mode (`devMode`). |
-| `GET /api/machines/:machineId` | Returns kiosk online status and synced pricing (`bwPerPagePaise`, `colorPerPagePaise`, `shopName`, `supportedPaperSizes`). |
+| `GET /api/machines/:machineId` | Returns kiosk online status and synced pricing (`bwPerPagePaise`, `colorPerPagePaise`, `shopName`, `supportedPaperSizes`, `printerProfiles`). |
 | `GET /api/machines/:machineId/active-jobs` | Returns active unprinted jobs for kiosk synchronization. Requires `Authorization: Bearer <auth_token>` (or `?token=<auth_token>`). |
 | `GET /api/jobs/by-otp/:otp` | On-demand OTP lookup fallback returning full job payload and file download URLs. Requires kiosk `Authorization: Bearer <auth_token>` matching the target machine. |
 | `POST /api/jobs` | Accepts multipart `files`, `machine_id`, `copies`, `color` (plus `per_file_settings`); detects PDF page counts; calculates amount in paise; creates Razorpay order (or dev order). |
@@ -192,14 +201,15 @@ If the kiosk disconnects during checkout, it resumes polling pending orders on s
 - **`src/macos_print.m`**: Native macOS PDFKit printing integration (`macos_print_pdf`):
   - Bridges Objective-C Cocoa APIs to Rust `extern "C"`.
   - Instantiates `PDFDocument` from file path and generates `NSPrintOperation`.
-  - Configures `kPDFPrintPageScaleToFit` with `autoRotate: NO` (since pages are pre-normalized), completely eliminating printer manual feed tray prompts and orientation distortions on macOS.
+  - Applies duplex with PrintCore. Uses actual-size printing when the PDF and selected paper dimensions match. Offline eligible queues use CUPS submission.
+- **`src/windows_pdf.ps1`**: Embedded in Windows builds and invoked with Windows PowerShell. Renders PDF pages with Windows Runtime and submits them through the selected driver with paper size, orientation, colour, copies, and sides.
 - **`src/printer.rs`**:
   - `is_pdf_file()`: Inspects file extension, MIME type, `print_ready` setting, and `%PDF` magic bytes to route converted images and documents to native PDFKit or CUPS.
   - `build_file_print_properties()`: Assembles sanitized CUPS options (`fit-to-page`, `orientation-requested: 3`, `media-source: auto`) while preventing duplicate `landscape` tags for pre-composed print-ready documents.
   - `list_system_printers()`: Enumerates system printers via the `printers` crate, performs canonical name matching, resolves Bonjour ghost loopback aliases (`<PrinterName> @ <Host>`), and deduplicates network loopback entries.
-  - `resolve_printer_with_alias_handling()`: Intelligent alias resolution matching requested printer names against canonical hardware queues or network aliases, with automatic fallback to the OS default printer.
-  - `route_file_to_printer()`: Capability-based routing matching document requirements (Color/BW, A4/A3/Legal/Letter) with round-robin multi-printer load balancing and graceful fallback cascade.
-  - `print_job_files_pooled()`: Dispatches each file in a job to its resolved printer with fallback handling.
+  - `resolve_printer_with_alias_handling()`: Intelligent alias resolution matching requested printer names against canonical hardware queues or network aliases, for system queue lookup.
+  - `route_file_to_printer()`: Capability-based routing matching paper, colour and sides with round-robin selection among compatible queues.
+  - `print_job_files_pooled()`: Resolves all destinations before spooling. macOS and Linux check offline queues with `lpstat -p -a`; Windows uses spooler state flags. A missing or ineligible destination holds the job.
   - `print_test_page()`: Sends an aligned diagnostic test page to any selected printer.
 - **`src/ws_client.rs`**:
   - `build_ws_url()`: Converts `http(s)://` to `ws(s)://.../ws`.
@@ -366,3 +376,7 @@ cargo test
 cd desktop-kiosk
 npx tauri dev
 ```
+
+### Verification scope
+
+Automated tests cover PDF grids and pricing, image fill options, composed PDF dimensions, capability validation, and offline queue eligibility. The browser checkout was exercised at phone and desktop widths with one order containing a standalone image grid, a duplex collage, and an ID card copy. Dev payment verified dispatch and OTP display. Physical print output and live Windows and Linux spooler behaviour still need hardware verification.

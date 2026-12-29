@@ -3694,3 +3694,55 @@ textarea:focus {
   border-top: 1px solid var(--border-subtle);
   padding-top: 18px;
 }
+
+.settings-frame { display: flex; flex: 1; min-height: 0; overflow: hidden; }
+.settings-nav { width: 256px; flex-direction: column; }
+.settings-tabs { display: flex; flex-direction: column; gap: 6px; }
+.settings-content { min-width: 0; container-type: inline-size; }
+.settings-content > * { flex-shrink: 0; }
+.settings-header { flex-wrap: wrap; }
+.settings-header > div { min-width: 0; flex-wrap: wrap; }
+.settings-header code { overflow-wrap: anywhere; }
+.sides-group { margin: 0; padding: 0; border: 0; min-width: 0; }
+.sides-group legend { padding: 0; margin-bottom: 8px; }
+.sides-pill { position: relative; cursor: pointer; }
+.sides-group:disabled .sides-pill { opacity: .6; cursor: default; }
+.sides-pill input, .sides-group .visually-hidden {
+  position: absolute; width: 1px; height: 1px; overflow: hidden;
+  clip-path: inset(50%); white-space: nowrap; margin: 0; padding: 0;
+}
+.sides-pill:has(:focus-visible) { outline: 2px solid var(--accent-primary); outline-offset: 3px; }
+.bento-card-body { grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); }
+.bento-card-body .bento-mode-pill { min-width: min(100%, 8rem); }
+.compact-center, .compact-pills-group, .compact-right { flex-wrap: wrap; }
+.compact-center { min-width: 0; flex-shrink: 1; }
+.compact-name-input { min-width: 0; }
+@container (max-width: 64rem) {
+  .printer-compact-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+  .compact-center { grid-row: 2; grid-column: 1 / -1; }
+  .compact-right { grid-row: 1; grid-column: 2; }
+}
+@container (max-width: 32rem) {
+  .printer-compact-row { grid-template-columns: minmax(0,1fr); }
+  .compact-right { grid-row: 3; grid-column: 1; }
+  .compact-left { flex-wrap: wrap; }
+  .bento-header-left, .bento-nickname-wrap, .bento-name-input { min-width: 0; max-width: 100%; }
+  .bento-header-right { flex-wrap: wrap; }
+  .printer-bento-card { padding: 14px; }
+}
+@media (max-width: 800px) {
+  .settings-frame { flex-direction: column; }
+  .settings-nav { width: 100%; }
+  .settings-tabs { flex-direction: row; overflow-x: auto; }
+  .settings-tabs button { white-space: nowrap; flex-shrink: 0; }
+  .settings-nav > div:last-child { display: none !important; }
+  .settings-header { --settings-header-padding: 10px 14px; }
+  .settings-content { --settings-content-padding: 16px; }
+}
+@media (max-width: 580px), (max-height: 500px) {
+  .settings-header > div:first-child > div { display: none; }
+  .settings-header > div:nth-child(2) > div { display: none !important; }
+}
+@media (pointer: coarse) {
+  :is(.bento-pills-row, .compact-center) :is(button, .sides-pill) { min-height: 44px; }
+}

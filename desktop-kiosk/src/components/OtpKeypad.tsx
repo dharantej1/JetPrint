@@ -19,6 +19,9 @@ interface OtpKeypadProps {
   onSubmit: () => void;
   status: OtpFeedbackStatus;
   feedbackMessage: string;
+  onDismissFeedback?: () => void;
+  simplexLabel?: string;
+  onConfirmSimplex?: () => void;
   printedJob?: PrintJob | null;
   disabled?: boolean;
   onNavigateToQr?: () => void;
@@ -30,6 +33,9 @@ export const OtpKeypad: React.FC<OtpKeypadProps> = ({
   onSubmit,
   status,
   feedbackMessage,
+  onDismissFeedback,
+  simplexLabel,
+  onConfirmSimplex,
   printedJob = null,
   disabled = false,
   onNavigateToQr,
@@ -55,7 +61,7 @@ export const OtpKeypad: React.FC<OtpKeypadProps> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       if (disabled || isBusy) return;
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT")) {
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || (target.tagName === "BUTTON" && e.key === "Enter"))) {
         return;
       }
       if (/^[0-9]$/.test(e.key)) {
@@ -115,7 +121,14 @@ export const OtpKeypad: React.FC<OtpKeypadProps> = ({
         <span>
           {feedbackMessage || "Enter your 6-digit OTP and tap Print"}
         </span>
+        {status === "error" && onDismissFeedback && (
+          <button type="button" className="btn-secondary" onClick={onDismissFeedback}>Dismiss</button>
+        )}
       </div>
+
+      {status === "error" && simplexLabel && (
+        <button type="button" className="btn-primary" onClick={onConfirmSimplex}>{simplexLabel}</button>
+      )}
 
       {status === "success" && printedJob && printedJob.files.length > 0 && (
         <div className="otp-printed-docs" aria-label="Printed documents">

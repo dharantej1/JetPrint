@@ -21,7 +21,7 @@ use commands::{
     keep_existing_data, list_jobs, list_printers, open_logs_window, pick_storage_folder,
     print_job_direct, reset_installation_data, reset_machine_identity, reset_password_with_phrase,
     save_configured_printers, set_fullscreen, set_storage_path, sync_active_jobs, test_print, toggle_fullscreen,
-    update_settings, verify_otp_and_print, verify_owner_password, AppState,
+    simplex_offer, update_settings, verify_otp_and_print, verify_owner_password, AppState,
 };
 use db::{current_exe_fingerprint, Database};
 use logger::AppLogger;
@@ -119,6 +119,7 @@ pub fn run() {
             get_configured_printers,
             save_configured_printers,
             test_print,
+            simplex_offer,
             verify_otp_and_print,
             sync_active_jobs,
             print_job_direct,

@@ -423,6 +423,35 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
     );
   };
 
+  const sidesSelector = (printer: ConfiguredPrinter, key: string, compact = false) => {
+    const duplex = printer.capabilities.some(cap => cap.toLowerCase() === "duplex");
+    return (
+      <fieldset className="sides-group" disabled={!printer.enabled}>
+        <legend className={compact ? "visually-hidden" : "bento-group-label"}>Supported sides</legend>
+        <div className={compact ? "compact-pills-group" : "bento-pills-row"}>
+          {["Single-sided only", "Single + double-sided"].map((label, index) => {
+            const allowDuplex = index === 1;
+            const selected = duplex === allowDuplex;
+            return (
+              <label key={label} className={`${compact ? "compact-pill" : "bento-mode-pill"} sides-pill${selected ? " active" : ""}`}>
+                <input type="radio" name={`sides-${key}`} checked={selected}
+                  onChange={() => {
+                    const capabilities = printer.capabilities.filter(cap => cap.toLowerCase() !== "duplex");
+                    if (allowDuplex) capabilities.push("Duplex");
+                    handleUpdatePrinterField(key, { capabilities });
+                  }} />
+                {compact ? selected && <Check size={10} /> : (
+                  <span className="bento-pill-check">{selected && <Check size={12} />}</span>
+                )}
+                <span>{label}</span>
+              </label>
+            );
+          })}
+        </div>
+      </fieldset>
+    );
+  };
+
   const handleTestPrint = async (printer: ConfiguredPrinter) => {
     const key = printer.name || printer.systemName || printer.id;
     setTestPrintStatus((prev) => ({ ...prev, [key]: "Sending test print..." }));
@@ -656,12 +685,12 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
       }}
     >
       {/* Top Header */}
-      <header
+      <header className="settings-header"
         style={{
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          padding: "12px 24px",
+          padding: "var(--settings-header-padding, 12px 24px)",
           background: "var(--bg-card)",
           borderBottom: "1px solid var(--border-subtle)",
           backdropFilter: "blur(16px)",
@@ -804,23 +833,22 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
       </header>
 
       {/* Main Workspace Layout (Sidebar + Content Panel) */}
-      <div style={{ display: "flex", flex: 1, overflow: "hidden" }}>
+      <div className="settings-frame">
         {/* Left Navigation Sidebar */}
-        <nav
+        <nav aria-label="Settings" className="settings-nav"
           style={{
-            width: 256,
+
             overflowY: "auto",
             background: "rgba(15, 23, 42, 0.7)",
             borderRight: "1px solid var(--border-subtle)",
             display: "flex",
-            flexDirection: "column",
             justifyContent: "space-between",
             gap: 16,
             padding: "16px 12px",
             flexShrink: 0,
           }}
         >
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          <div className="settings-tabs">
             {settingsTabs.map(({ id, label, icon: Icon }) => (
               <button
                 key={id}
@@ -908,11 +936,11 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
         </nav>
 
         {/* Right Content Panel (Scrollable) */}
-        <main
+        <main className="settings-content"
           style={{
             flex: 1,
             overflowY: "auto",
-            padding: "24px 32px",
+            padding: "var(--settings-content-padding, 24px 32px)",
             display: "flex",
             flexDirection: "column",
             gap: 24,
@@ -1445,6 +1473,7 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
                               </button>
                             </div>
 
+                            {sidesSelector(printer, printerKey, true)}
                             <div className="compact-pills-group compact-trays">
                               {["A4", "Legal", "Letter", "A3"].map(
                                 (size) => {
@@ -1752,6 +1781,7 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
                               </div>
                             </div>
 
+                            {sidesSelector(printer, printerKey)}
                             {/* Column 2: Paper Trays */}
                             <div className="bento-group">
                               <span className="bento-group-label">
@@ -1886,7 +1916,7 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
               <div
                 style={{
                   display: "grid",
-                  gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 280px), 1fr))",
                   gap: 16,
                 }}
               >
@@ -2171,7 +2201,7 @@ export const DedicatedSettingsPage: React.FC<DedicatedSettingsPageProps> = ({
               <div
                 style={{
                   display: "grid",
-                  gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 280px), 1fr))",
                   gap: 16,
                 }}
               >

@@ -196,10 +196,66 @@ pub fn list_printers() -> Result<Vec<PrinterInfo>, String> {
     Ok(list_system_printers())
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimplexOffer {
+    job_id: String,
+    sheets: u64,
+}
+
+fn single_sided_sheets(job: &PrintJob) -> Option<u64> {
+    let mut total = 0;
+    for file in &job.files {
+        let Some(s) = &file.settings else {
+            total += u64::from(file.pages) * u64::from(job.copies);
+            continue;
+        };
+        let selected = if s.page_range.trim().eq_ignore_ascii_case("all") {
+            file.pages
+        } else {
+            let mut pages = std::collections::HashSet::new();
+            for part in s.page_range.split(',') {
+                let (start,end) = part.split_once('-').unwrap_or((part,part));
+                let start: u32 = start.trim().parse().ok()?;
+                let end: u32 = end.trim().parse().ok()?;
+                pages.extend(start.max(1)..=end.min(file.pages));
+            }
+            if pages.is_empty() { return None; }
+            pages.len() as u32
+        };
+        total += u64::from(selected.div_ceil(s.pages_per_sheet.max(1))) * u64::from(s.copies);
+    }
+    Some(total)
+}
+
+#[tauri::command]
+pub fn simplex_offer(state: State<'_, AppState>, otp: String) -> Result<Option<SimplexOffer>, String> {
+    let db = state.storage.db();
+    let Some(mut job) = db.get_job_by_otp(&otp)? else { return Ok(None); };
+    if job.status != JobStatus::Pending || !job.files.iter().any(|f| f.settings.as_ref().is_some_and(|s| s.duplex == "2-sided")) {
+        return Ok(None);
+    }
+    let cfg = db.get_config()?;
+    let available = crate::printer::available_printers(&db.get_configured_printers()?);
+    for file in &mut job.files {
+        if let Some(s) = &mut file.settings {
+            s.duplex = "1-sided".into();
+            if (s.color && !cfg.supports_color) || s.paper_size.as_ref().is_some_and(|size| !cfg.supported_paper_sizes.contains(size)) {
+                return Ok(None);
+            }
+        }
+        if crate::printer::route_file_to_printer(file, job.color, &available, None).is_none() {
+            return Ok(None);
+        }
+    }
+    Ok(single_sided_sheets(&job).map(|sheets| SimplexOffer { job_id: job.id, sheets }))
+}
+
 #[tauri::command]
 pub async fn verify_otp_and_print(
     state: State<'_, AppState>,
     otp: String,
+    confirmed_simplex_job: Option<String>,
 ) -> Result<PrintResult, String> {
     let trimmed = otp.trim().to_string();
     if trimmed.len() != 6 || !trimmed.chars().all(|c| c.is_ascii_digit()) {
@@ -209,7 +265,7 @@ pub async fn verify_otp_and_print(
     let _print_guard = PRINT_LOCK.lock().await;
 
     let db = state.storage.db();
-    let job = match db.get_job_by_otp(&trimmed)? {
+    let mut job = match db.get_job_by_otp(&trimmed)? {
         Some(j) => j,
         None => {
             // Fall back to querying Cloud Relay: GET /api/jobs/by-otp/:otp
@@ -309,8 +365,29 @@ pub async fn verify_otp_and_print(
     }
 
     let cfg = db.get_config()?;
-    let configured_printers = db.get_configured_printers().unwrap_or_default();
-    db.update_job_status(&job.id, JobStatus::Printing)?;
+    if !cfg.supports_color && job.files.iter().any(|f| f.settings.as_ref().map_or(job.color, |s| s.color)) {
+        let reason = "Job on hold: colour printing is currently unavailable at this kiosk.";
+        state.relay.send_job_status(&job.id, "held", Some(reason));
+        return Err(reason.into());
+    }
+    let configured_printers = db.get_configured_printers()?;
+    if let Some(confirmed_id) = confirmed_simplex_job {
+        if confirmed_id != job.id || job.status != JobStatus::Pending {
+            return Err("The order changed. Enter the print code again.".into());
+        }
+        let current = simplex_offer(state.clone(), trimmed.clone())?;
+        if current.as_ref().map(|offer| &offer.job_id) != Some(&confirmed_id) {
+            return Err("Job on hold: the single-sided option is no longer available. Retry when a compatible printer is ready.".into());
+        }
+        for file in &mut job.files {
+            if let Some(settings) = &mut file.settings { settings.duplex = "1-sided".into(); }
+        }
+        db.begin_confirmed_simplex_print(&job)?;
+        state.relay.send_simplex_confirmation(&job.id);
+        state.logger.log("INFO", &format!("Customer approved single-sided printing for {}", job.id));
+    } else {
+        db.update_job_status(&job.id, JobStatus::Printing)?;
+    }
     state.relay.send_job_status(&job.id, "printing", None);
     state
         .logger
@@ -323,10 +400,7 @@ pub async fn verify_otp_and_print(
     let default_printer = cfg.default_printer.clone();
     let supported_sizes = cfg.supported_paper_sizes.clone();
 
-    let print_timeout = std::time::Duration::from_secs(30);
-    let print_result = tokio::time::timeout(
-        print_timeout,
-        tokio::task::spawn_blocking(move || {
+    let res = tokio::task::spawn_blocking(move || {
             print_job_files_pooled(
                 &files,
                 copies,
@@ -336,19 +410,15 @@ pub async fn verify_otp_and_print(
                 Some(&supported_sizes),
                 None,
             )
-        }),
-    )
-    .await;
-
-    let res = match print_result {
-        Ok(spawn_res) => match spawn_res {
-            Ok(inner_res) => inner_res,
-            Err(e) => Err(format!("Print task error: {e}")),
-        },
-        Err(_) => Err("Printing timed out after 30 seconds. Please check printer connection.".to_string()),
-    };
+    }).await.map_err(|e| format!("Print task error: {e}")).and_then(|result| result);
 
     if let Err(err) = res {
+        if err.starts_with("Job on hold:") {
+            db.update_job_status(&job.id, JobStatus::Pending)?;
+            state.relay.send_job_status(&job.id, "held", Some(&err));
+            state.logger.log("WARN", &err);
+            return Err(err);
+        }
         let _ = db.update_job_status(&job.id, JobStatus::Failed);
         state.relay.send_job_status(&job.id, "failed", Some(&err));
         state.logger.log(
@@ -424,7 +494,12 @@ pub async fn print_job_direct(
     }
 
     let cfg = db.get_config()?;
-    let configured_printers = db.get_configured_printers().unwrap_or_default();
+    if !cfg.supports_color && job.files.iter().any(|f| f.settings.as_ref().map_or(job.color, |s| s.color)) {
+        let reason = "Job on hold: colour printing is currently unavailable at this kiosk.";
+        state.relay.send_job_status(&job.id, "held", Some(reason));
+        return Err(reason.into());
+    }
+    let configured_printers = db.get_configured_printers()?;
     db.update_job_status(&job.id, JobStatus::Printing)?;
     state.relay.send_job_status(&job.id, "printing", None);
     state.logger.log(
@@ -440,10 +515,7 @@ pub async fn print_job_direct(
     let supported_sizes = cfg.supported_paper_sizes.clone();
     let overrides_clone = overrides.clone();
 
-    let print_timeout = std::time::Duration::from_secs(30);
-    let print_result = tokio::time::timeout(
-        print_timeout,
-        tokio::task::spawn_blocking(move || {
+    let res = tokio::task::spawn_blocking(move || {
             let overrides_ref = if overrides_clone.is_empty() {
                 None
             } else {
@@ -458,19 +530,15 @@ pub async fn print_job_direct(
                 Some(&supported_sizes),
                 overrides_ref,
             )
-        }),
-    )
-    .await;
-
-    let res = match print_result {
-        Ok(spawn_res) => match spawn_res {
-            Ok(inner_res) => inner_res,
-            Err(e) => Err(format!("Print task error: {e}")),
-        },
-        Err(_) => Err("Printing timed out after 30 seconds. Please check printer connection.".to_string()),
-    };
+    }).await.map_err(|e| format!("Print task error: {e}")).and_then(|result| result);
 
     if let Err(err) = res {
+        if err.starts_with("Job on hold:") {
+            db.update_job_status(&job.id, JobStatus::Pending)?;
+            state.relay.send_job_status(&job.id, "held", Some(&err));
+            state.logger.log("WARN", &err);
+            return Err(err);
+        }
         let _ = db.update_job_status(&job.id, JobStatus::Failed);
         state.relay.send_job_status(&job.id, "failed", Some(&err));
         state.logger.log(
@@ -549,6 +617,7 @@ pub fn save_configured_printers(
 ) -> Result<Vec<ConfiguredPrinter>, String> {
     let db = state.storage.db();
     let saved = db.save_configured_printers(&printers)?;
+    state.relay.trigger_reconnect();
     state.logger.log(
         "INFO",
         &format!("Saved {} configured printer(s)", saved.len()),

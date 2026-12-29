@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use printers::common::base::job::PrinterJobOptions;
+use printers::common::base::printer::{Printer, PrinterState};
 use printers::{get_default_printer, get_printer_by_name, get_printers};
 
 use crate::models::{ConfiguredPrinter, JobFile, PrinterInfo, PrinterPoolType};
@@ -167,123 +168,92 @@ pub fn printer_matches_paper_size(p: &ConfiguredPrinter, paper_size: &str) -> bo
     false
 }
 
-/// Routes a job file to the appropriate printer based on color and paper size requirements,
-/// matching via capability-based routing with round-robin load balancing and graceful fallback.
+pub fn supports_duplex(printer: &ConfiguredPrinter) -> bool {
+    printer.capabilities.iter().any(|cap| cap.eq_ignore_ascii_case("duplex"))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn cups_accepts_offline_queue(status: &str, queue: &str) -> bool {
+    let printer_line = format!("printer {queue} ");
+    let accepting_line = format!("{queue} accepting requests");
+    let enabled = status.lines().any(|line| {
+        line.strip_prefix(&printer_line).is_some_and(|state| {
+            state.starts_with("is idle.") || state.starts_with("now printing ")
+        })
+    });
+    enabled && status.lines().any(|line| {
+        line == accepting_line || line.strip_prefix(&accepting_line).is_some_and(|rest| rest.starts_with(' '))
+    })
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_queue_can_receive(state: &PrinterState, reasons: &[String]) -> bool {
+    // The library can report OFFLINE even when the queue is also paused or being deleted.
+    let blocked = reasons.iter().any(|reason| {
+        matches!(reason.as_str(), "paused" | "pending_deletion" | "server_unknown")
+    });
+    !blocked && match state {
+        PrinterState::OFFLINE => reasons.iter().any(|reason| reason == "offline"),
+        PrinterState::PAUSED => false,
+        _ => true,
+    }
+}
+
+pub fn available_printers(configured: &[ConfiguredPrinter]) -> Vec<ConfiguredPrinter> {
+    let queues = system_queues();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let cups_status = if queues.iter().any(|queue| queue.state == PrinterState::OFFLINE) {
+        std::process::Command::new("/usr/bin/lpstat")
+            .args(["-p", "-a"])
+            .env("LC_ALL", "C")
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+    } else {
+        None
+    };
+
+    configured.iter().filter(|p| p.enabled && queues.iter().any(|q| {
+        if q.name != p.name && q.system_name != p.name {
+            return false;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            windows_queue_can_receive(&q.state, &q.state_reasons)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            if q.state == PrinterState::OFFLINE {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                return cups_status.as_deref().is_some_and(|status| cups_accepts_offline_queue(status, &q.system_name));
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                return false;
+            }
+            q.state != PrinterState::PAUSED
+        }
+    })).cloned().collect()
+}
+
+fn matches_file(p: &ConfiguredPrinter, file: &JobFile, job_color: bool) -> bool {
+    let settings = file.settings.as_ref();
+    p.enabled && printer_matches_color(p, settings.map_or(job_color, |s| s.color))
+        && printer_matches_paper_size(p, settings.and_then(|s| s.paper_size.as_deref()).unwrap_or("A4"))
+        && (settings.map(|s| s.duplex.as_str()) != Some("2-sided") || supports_duplex(p))
+}
+
 pub fn route_file_to_printer(
-    file: &JobFile,
-    job_color: bool,
-    configured_printers: &[ConfiguredPrinter],
-    default_printer: Option<&str>,
+    file: &JobFile, job_color: bool, configured: &[ConfiguredPrinter], _default: Option<&str>,
 ) -> Option<String> {
-    // 1. If file already has an assigned printer specified, use it
-    if let Some(ref assigned) = file.assigned_printer {
-        let trimmed = assigned.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
+    let mut eligible: Vec<_> = configured.iter().filter(|p| matches_file(p, file, job_color)).collect();
+    if let Some(p) = eligible.iter().find(|p| Some(&p.name) == file.assigned_printer.as_ref()) {
+        return Some(p.name.clone());
     }
-
-    let enabled: Vec<&ConfiguredPrinter> =
-        configured_printers.iter().filter(|p| p.enabled).collect();
-    if enabled.is_empty() {
-        return default_printer
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+    if eligible.iter().any(|p| !p.capabilities.is_empty()) {
+        eligible.retain(|p| !p.capabilities.is_empty());
     }
-
-    let paper_size = file
-        .settings
-        .as_ref()
-        .and_then(|s| s.paper_size.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("A4");
-
-    let is_color = file.settings.as_ref().map(|s| s.color).unwrap_or(job_color);
-
-    // 2. Filter enabled printers that match the required color mode
-    let color_printers: Vec<&ConfiguredPrinter> = enabled
-        .iter()
-        .copied()
-        .filter(|p| printer_matches_color(p, is_color))
-        .collect();
-
-    // 3. Among color-matching printers, filter those supporting the requested paper size
-    let exact_printers: Vec<&ConfiguredPrinter> = color_printers
-        .iter()
-        .copied()
-        .filter(|p| printer_matches_paper_size(p, paper_size))
-        .collect();
-
-    // Prefer printers that explicitly specify capabilities over those relying on empty legacy fallback
-    let explicit_exact: Vec<&ConfiguredPrinter> = exact_printers
-        .iter()
-        .copied()
-        .filter(|p| !p.capabilities.is_empty())
-        .collect();
-    let target_exact = if !explicit_exact.is_empty() {
-        &explicit_exact
-    } else {
-        &exact_printers
-    };
-
-    if !target_exact.is_empty() {
-        let printer_set_key = target_exact
-            .iter()
-            .map(|p| p.name.as_str())
-            .collect::<Vec<_>>()
-            .join("+");
-        let key = format!(
-            "{}_{}_{}",
-            if is_color { "color" } else { "bw" },
-            paper_size.to_lowercase(),
-            printer_set_key
-        );
-        let idx = get_next_round_robin_for_key(&key, target_exact.len());
-        return Some(target_exact[idx].name.clone());
-    }
-
-    // 4. Graceful fallback: If no printer explicitly matches paper size, fallback to any printer matching color mode
-    let explicit_color: Vec<&ConfiguredPrinter> = color_printers
-        .iter()
-        .copied()
-        .filter(|p| !p.capabilities.is_empty())
-        .collect();
-    let target_color = if !explicit_color.is_empty() {
-        &explicit_color
-    } else {
-        &color_printers
-    };
-
-    if !target_color.is_empty() {
-        let printer_set_key = target_color
-            .iter()
-            .map(|p| p.name.as_str())
-            .collect::<Vec<_>>()
-            .join("+");
-        let key = format!(
-            "{}_fallback_{}",
-            if is_color { "color" } else { "bw" },
-            printer_set_key
-        );
-        let idx = get_next_round_robin_for_key(&key, target_color.len());
-        return Some(target_color[idx].name.clone());
-    }
-
-    // 5. Fallback to default printer
-    if let Some(def_p) = enabled.iter().find(|p| p.is_default) {
-        return Some(def_p.name.clone());
-    }
-    if let Some(def_name) = default_printer.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(p) = enabled.iter().find(|p| p.name == def_name) {
-            return Some(p.name.clone());
-        }
-        return Some(def_name.to_string());
-    }
-
-    // 6. Fallback to any enabled printer
-    enabled.first().map(|p| p.name.clone())
+    let key = eligible.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join("+");
+    eligible.get(get_next_round_robin_for_key(&key, eligible.len())).map(|p| p.name.clone())
 }
 
 /// Checks whether a job file is a PDF (by extension, MIME type, print_ready flag, or magic bytes).
@@ -329,16 +299,16 @@ pub fn try_macos_native_print(
     is_duplex: bool,
     is_landscape: bool,
     paper_size: Option<&str>,
-) -> bool {
+) -> Result<bool, String> {
     use std::ffi::CString;
 
     let c_printer = match CString::new(printer_name) {
         Ok(c) => c,
-        Err(_) => return false,
+        Err(_) => return Ok(false),
     };
     let c_path = match CString::new(pdf_path) {
         Ok(c) => c,
-        Err(_) => return false,
+        Err(_) => return Ok(false),
     };
     let c_paper = paper_size.and_then(|s| CString::new(s).ok());
     let paper_ptr = c_paper.as_ref().map(|c| c.as_ptr()).unwrap_or(std::ptr::null());
@@ -356,10 +326,12 @@ pub fn try_macos_native_print(
 
     if res == 0 {
         eprintln!("[JetPrint Printer] Printed '{pdf_path}' via native macOS PDFKit to '{printer_name}'");
-        true
+        Ok(true)
+    } else if res == -5 {
+        Err("Check the macOS print queue before retrying. Submission was interrupted.".into())
     } else {
         eprintln!("[JetPrint Printer] Native macOS print returned code {res}; falling back to spooler");
-        false
+        Ok(false)
     }
 }
 
@@ -398,9 +370,29 @@ pub fn resolve_printer_with_alias_handling(name: &str) -> Option<printers::commo
     })
 }
 
+#[cfg(target_os = "windows")]
+fn print_windows_pdf(file: &JobFile, queue: &str, copies: u32, color: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let settings = file.settings.as_ref();
+    let output = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", include_str!("windows_pdf.ps1")])
+        .creation_flags(0x08000000)
+        .env("JETPRINT_QUEUE", queue)
+        .env("JETPRINT_FILE", &file.local_path)
+        .env("JETPRINT_SIZE", settings.and_then(|s| s.paper_size.as_deref()).unwrap_or("A4"))
+        .env("JETPRINT_SIDES", settings.map_or("1-sided", |s| &s.duplex))
+        .env("JETPRINT_ORIENTATION", settings.map_or("portrait", |s| &s.orientation))
+        .env("JETPRINT_COPIES", settings.map_or(copies, |s| s.copies).to_string())
+        .env("JETPRINT_COLOR", settings.map_or(color, |s| s.color).to_string())
+        .output().map_err(|e| format!("Could not start Windows PDF printing: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("Check the Windows print queue before retrying: {}", String::from_utf8_lossy(&output.stderr)));
+    }
+    Ok(())
+}
+
 /// Prints all files in a job using pooled routing per file.
-/// For each file: matches color/paperSize to pool with round-robin, checks overrides,
-/// falls back to default printer or OS default, and dispatches to the spooler.
+/// Resolve every destination against the requested settings before sending any file.
 pub fn print_job_files_pooled(
     files: &[JobFile],
     copies: u32,
@@ -416,37 +408,50 @@ pub fn print_job_files_pooled(
 
     let mut printed_assignments = Vec::with_capacity(files.len());
 
+    // Resolve the entire order before submitting its first file.
+    let available = available_printers(configured_printers);
+    let mut destinations = Vec::with_capacity(files.len());
     for file in files {
-        let path = std::path::Path::new(&file.local_path);
-        if !path.exists() {
-            return Err(format!(
-                "Downloaded file missing on disk: {}",
-                file.filename
-            ));
+        if !std::path::Path::new(&file.local_path).is_file() {
+            return Err(format!("Downloaded file missing on disk: {}", file.filename));
         }
+        if let Some(size) = file.settings.as_ref().and_then(|s| s.paper_size.as_deref()) {
+            if supported_paper_sizes.is_some_and(|sizes| !sizes.iter().any(|s| s.eq_ignore_ascii_case(size))) {
+                return Err(format!("Job on hold: {size} paper is no longer available at this kiosk."));
+            }
+        }
+        let override_name = file_printer_overrides.and_then(|map| map.get(&file.file_id));
+        let name = match override_name {
+            Some(name) => available.iter().find(|p| &p.name == name && matches_file(p, file, color)).map(|p| p.name.clone()),
+            None => route_file_to_printer(file, color, &available, default_printer),
+        }.ok_or_else(|| {
+            let compatible = configured_printers.iter().any(|p| {
+                override_name.is_none_or(|name| &p.name == name) && matches_file(p, file, color)
+            });
+            if compatible {
+                "Job on hold: the matching print queue is unavailable. Check the printer and retry.".into()
+            } else {
+                let settings = file.settings.as_ref();
+                let paper = settings.and_then(|s| s.paper_size.as_deref()).unwrap_or("A4");
+                let mode = if settings.map_or(color, |s| s.color) { "colour" } else { "B&W" };
+                let sides = if settings.is_some_and(|s| s.duplex == "2-sided") { "double-sided" } else { "single-sided" };
+                format!("Job on hold: no enabled printer is configured for {paper}, {mode}, {sides}. Check Printers & Capabilities.")
+            }
+        })?;
+        let printer = get_printers().into_iter().find(|p| p.name == name || p.system_name == name)
+            .ok_or_else(|| format!("Job on hold: printer {name} is unavailable. Restore it and retry."))?;
+        destinations.push(printer);
+    }
 
-        // Determine destination printer:
-        // 1. Explicit override map
-        // 2. Per-file assigned_printer
-        // 3. Smart routing (route_file_to_printer)
-        let resolved_printer_name = file_printer_overrides
-            .and_then(|ov| ov.get(&file.file_id).cloned())
-            .or_else(|| route_file_to_printer(file, color, configured_printers, default_printer))
-            .or_else(|| default_printer.map(str::to_string));
-
-        let printer = match resolved_printer_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(name) => resolve_printer_with_alias_handling(name)
-                .or_else(get_default_printer)
-                .ok_or_else(|| format!("Printer '{name}' not found on system"))?,
-            None => get_default_printer()
-                .ok_or_else(|| "No default system printer found".to_string())?,
-        };
-
+    for (file, printer) in files.iter().zip(destinations) {
         let target_name = printer.name.clone();
+
+        #[cfg(target_os = "windows")]
+        if is_pdf_file(file) {
+            print_windows_pdf(file, &printer.system_name, copies, color)?;
+            printed_assignments.push((file.file_id.clone(), target_name));
+            continue;
+        }
 
         let owned_props = build_file_print_properties(file, copies, color, supported_paper_sizes);
         let raw_properties: Vec<(&str, &str)> = owned_props
@@ -461,7 +466,9 @@ pub fn print_job_files_pooled(
         };
 
         #[cfg(target_os = "macos")]
-        let mac_printed = if is_pdf_file(file) {
+        // Submit offline jobs directly to CUPS and let macOS manage delivery.
+        let mac_printed = if printer.state != PrinterState::OFFLINE
+            && is_pdf_file(file) {
             let is_duplex = file.settings.as_ref().map(|s| s.duplex.as_str()) == Some("2-sided");
             let is_landscape = file
                 .settings
@@ -477,7 +484,7 @@ pub fn print_job_files_pooled(
                 is_duplex,
                 is_landscape,
                 paper_size,
-            )
+            )?
         } else {
             false
         };
@@ -488,41 +495,10 @@ pub fn print_job_files_pooled(
         let actual_target_name = if mac_printed {
             target_name
         } else {
-            let print_res = printer.print_file(&file.local_path, options.clone());
-            match print_res {
-                Ok(_) => target_name,
-                Err(e) => {
-                    eprintln!(
-                        "[JetPrint Printer] Failed to print '{}' to '{}': {e:?}",
-                        file.filename, target_name
-                    );
-                    // Attempt fallback to default printer if target_name is not already the fallback
-                    let fallback_printer = default_printer
-                        .and_then(resolve_printer_with_alias_handling)
-                        .or_else(get_default_printer)
-                        .filter(|p| p.name != target_name);
-
-                    if let Some(fallback) = fallback_printer {
-                        let fb_name = fallback.name.clone();
-                        eprintln!(
-                            "[JetPrint Printer] Retrying print of '{}' with fallback printer '{}'...",
-                            file.filename, fb_name
-                        );
-                        fallback.print_file(&file.local_path, options).map_err(|fb_err| {
-                            format!(
-                                "Failed to print '{}' to '{}' ({e:?}); fallback to '{}' also failed: {fb_err:?}",
-                                file.filename, target_name, fb_name
-                            )
-                        })?;
-                        fb_name
-                    } else {
-                        return Err(format!(
-                            "Failed to print '{}' to '{}': {e:?}",
-                            file.filename, target_name
-                        ));
-                    }
-                }
-            }
+            printer.print_file(&file.local_path, options).map_err(|e| format!(
+                "Check the print queue before retrying {} on {}: {e:?}", file.filename, target_name
+            ))?;
+            target_name
         };
 
         printed_assignments.push((file.file_id.clone(), actual_target_name));
@@ -557,8 +533,8 @@ pub fn print_test_page(printer_name: &str) -> Result<String, String> {
     Ok(format!("Test page sent to '{printer_name}' successfully"))
 }
 
-/// Lists all printers recognized by the operating system, filtering out ghost loopback aliases.
-pub fn list_system_printers() -> Vec<PrinterInfo> {
+/// Lists system queues, filtering out ghost loopback aliases.
+fn system_queues() -> Vec<Printer> {
     let all = get_printers();
     let local_names: std::collections::HashSet<String> = all.iter().map(|p| p.name.clone()).collect();
 
@@ -572,6 +548,11 @@ pub fn list_system_printers() -> Vec<PrinterInfo> {
             }
             true
         })
+        .collect()
+}
+
+pub fn list_system_printers() -> Vec<PrinterInfo> {
+    system_queues().into_iter()
         .map(|p| PrinterInfo {
             name: p.name,
             system_name: p.system_name,
@@ -644,9 +625,9 @@ pub fn build_file_print_properties(
             }
             .to_string(),
         ),
-        ("fit-to-page", "true".to_string()),
-        ("fitplot", "true".to_string()),
-        ("print-scaling", "fit".to_string()),
+        ("fit-to-page", (!print_ready).to_string()),
+        ("fitplot", (!print_ready).to_string()),
+        ("print-scaling", if print_ready { "none" } else { "fit" }.to_string()),
         ("job-sheets", "none,none".to_string()),
         ("media", chosen_paper_size.to_string()),
         ("PageSize", chosen_paper_size.to_string()),
@@ -734,7 +715,7 @@ pub fn print_job_files(
                 is_duplex,
                 is_landscape,
                 paper_size,
-            )
+            )?
         } else {
             false
         };
@@ -756,6 +737,41 @@ pub fn print_job_files(
 mod tests {
     use super::*;
     use crate::models::FilePrintSettings;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn offline_queue_requires_enabled_and_accepting_cups_destination() {
+        assert!(cups_accepts_offline_queue(
+            "printer HP_Office is idle. enabled since today\nHP_Office accepting requests since today",
+            "HP_Office",
+        ));
+        assert!(!cups_accepts_offline_queue(
+            "printer HP_Office disabled since today\nHP_Office accepting requests since today",
+            "HP_Office",
+        ));
+        assert!(!cups_accepts_offline_queue(
+            "printer HP_Office is idle. enabled since today\nHP_Office not accepting requests since today",
+            "HP_Office",
+        ));
+        assert!(!cups_accepts_offline_queue(
+            "printer HP_Office_2 is idle. enabled since today\nHP_Office_2 accepting requests since today",
+            "HP_Office",
+        ));
+    }
+
+    #[test]
+    fn windows_offline_device_can_queue_unless_the_queue_is_blocked() {
+        let accepts = |state, reasons: &[&str]| {
+            windows_queue_can_receive(state, &reasons.iter().map(ToString::to_string).collect::<Vec<_>>())
+        };
+        assert!(accepts(&PrinterState::OFFLINE, &["offline"]));
+        assert!(!accepts(&PrinterState::OFFLINE, &["offline", "paused"]));
+        assert!(!accepts(&PrinterState::OFFLINE, &["offline", "pending_deletion"]));
+        assert!(!accepts(&PrinterState::OFFLINE, &["offline", "server_unknown"]));
+        assert!(!accepts(&PrinterState::OFFLINE, &["not_available"]));
+        assert!(!accepts(&PrinterState::READY, &["paused"]));
+        assert!(accepts(&PrinterState::READY, &[]));
+    }
 
     #[test]
     fn builds_per_file_print_properties_and_falls_back_to_job_defaults() {
@@ -978,7 +994,7 @@ mod tests {
         assert!(first_bw == Some("LaserJet-BW-1".to_string()) || first_bw == Some("LaserJet-BW-2".to_string()));
         assert!(second_bw == Some("LaserJet-BW-1".to_string()) || second_bw == Some("LaserJet-BW-2".to_string()));
 
-        // 4. Per-file explicit assignment overrides pool routing
+        // An unknown assignment is rerouted within the eligible pool.
         let override_file = JobFile {
             file_id: "f-ov".to_string(),
             filename: "special.pdf".to_string(),
@@ -989,9 +1005,9 @@ mod tests {
             assigned_printer: Some("Custom-Override-Printer".to_string()),
         };
         let routed_override = route_file_to_printer(&override_file, false, &printers, None);
-        assert_eq!(routed_override.as_deref(), Some("Custom-Override-Printer"));
+        assert!(matches!(routed_override.as_deref(), Some("LaserJet-BW-1" | "LaserJet-BW-2")));
 
-        // 5. Fallback when pool is empty: only Default-Fallback printer available
+        // A default B&W queue cannot fulfill a colour request.
         let default_only_printers = vec![ConfiguredPrinter {
             id: "p-def".to_string(),
             name: "Default-Only".to_string(),
@@ -1002,7 +1018,7 @@ mod tests {
             is_default: true,
         }];
         let routed_fallback = route_file_to_printer(&color_file, true, &default_only_printers, None);
-        assert_eq!(routed_fallback.as_deref(), Some("Default-Only"));
+        assert!(routed_fallback.is_none());
     }
 
     #[test]
@@ -1190,7 +1206,28 @@ mod tests {
     }
 
     #[test]
-    fn test_paper_size_routing_and_graceful_fallback() {
+    fn duplex_requires_one_printer_to_match_all_settings() {
+        let mut printer = ConfiguredPrinter {
+            id: "bw".into(), name: "bw".into(), nickname: None, enabled: true,
+            pool: PrinterPoolType::Bw, capabilities: vec!["B&W".into(), "Legal".into(), "Duplex".into()],
+            is_default: false,
+        };
+        let mut color = printer.clone();
+        color.name = "colour".into();
+        color.capabilities = vec!["Color".into(), "Legal".into()];
+        let file = JobFile {
+            file_id: "f".into(), filename: "f.pdf".into(), mime_type: "application/pdf".into(),
+            local_path: String::new(), pages: 3, assigned_printer: Some(color.name.clone()),
+            settings: Some(FilePrintSettings { color: true, duplex: "2-sided".into(),
+                paper_size: Some("Legal".into()), ..Default::default() }),
+        };
+        assert!(route_file_to_printer(&file, true, &[printer.clone(), color.clone()], Some("colour")).is_none());
+        printer.capabilities.push("Color".into());
+        assert_eq!(route_file_to_printer(&file, true, &[printer,color], None).as_deref(), Some("bw"));
+    }
+
+    #[test]
+    fn test_paper_size_routing_requires_a_compatible_queue() {
         let printers = vec![
             ConfiguredPrinter {
                 id: "p-a4".to_string(),
@@ -1263,14 +1300,12 @@ mod tests {
         assert_eq!(route_file_to_printer(&make_file("legal"), false, &printers, None).as_deref(), Some("Printer-Legal"));
         assert_eq!(route_file_to_printer(&make_file("a3"), false, &printers, None).as_deref(), Some("Printer-A3"));
 
-        // 2. Unmatched paper size (e.g. "Tabloid") gracefully falls back to any B&W printer
+        // 2. Unmatched paper size (e.g. "Tabloid") cannot print
         let tabloid_file = make_file("Tabloid");
         let routed_tabloid = route_file_to_printer(&tabloid_file, false, &printers, None);
-        assert!(routed_tabloid.is_some());
-        let name = routed_tabloid.unwrap();
-        assert!(["Printer-A4", "Printer-A3", "Printer-Legal", "Printer-Letter"].contains(&name.as_str()));
+        assert!(routed_tabloid.is_none());
 
-        // 3. Unmatched color job when no color printers exist falls back to default printer
+        // 3. Unmatched color job when no color printers exist is held
         let color_file = JobFile {
             file_id: "f-col-fb".to_string(),
             filename: "photo.pdf".to_string(),
@@ -1284,7 +1319,7 @@ mod tests {
             }),
             assigned_printer: None,
         };
-        assert_eq!(route_file_to_printer(&color_file, true, &printers, None).as_deref(), Some("Default-Station"));
+        assert_eq!(route_file_to_printer(&color_file, true, &printers, None).as_deref(), None);
     }
 
     #[test]

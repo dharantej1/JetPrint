@@ -69,7 +69,7 @@ Customers point their phone camera at the on-screen QR code, upload documents di
 <td width="33%" valign="top">
 
 ### Appliance-Grade Resilient
-Written in pure Rust on Tauri v2 with local SQLite, native CUPS and Windows spooler integration, and automated WebSocket reconnect loops. Runs 24/7 on hardware ranging from high-end PCs to a \$35 Raspberry Pi 4/5 with unattended boot-to-kiosk support. Guarantees zero lost orders through unacknowledged offline job flushes, reconnect active-job sync, and on-demand cloud OTP fallbacks.
+Written in pure Rust on Tauri v2 with local SQLite, native CUPS and Windows spooler integration, and automated WebSocket reconnect loops. Runs 24/7 on hardware ranging from high-end PCs to a \$35 Raspberry Pi 4/5 with unattended boot-to-kiosk support. Recovers pending orders through reconnect synchronization and on-demand OTP lookup.
 
 </td>
 <td width="33%" valign="top">
@@ -141,7 +141,8 @@ Customers never need to download an application, join a local Wi-Fi network, or 
 - **Zero App Footprint:** The mobile web app (`cloud-relay/public/`) opens in any modern smartphone browser immediately upon scanning the kiosk's dynamic QR code.
 - **Accurate Pre-flight Page Analysis:** Server-side PDF analysis using `pdf-lib` extracts exact page counts and orientation before charging, eliminating pricing surprises.
 - **Orientation Fidelity & EXIF Correction:** Detects smartphone camera EXIF rotation tags (tags 1, 3, 6, 8) and document viewports automatically, pre-normalizing landscape, portrait, and rotated images into print-ready layouts.
-- **Native OS & PDFKit Spooling:** Prints PDFs and converted images on macOS via native PDFKit (`NSPrintOperation`) and sanitized CUPS properties on Linux, bypassing driver manual-feed prompts and orientation clipping.
+- **Print files, Photo Collage, and ID Card Copy:** Use **Add to order** to combine PDFs, standalone images, image-only collages, and same-side ID copies. Preview the selected paper size and layout, then choose whether spare image grid spaces should stay empty or repeat photos.
+- **Printer capabilities:** Each enabled queue has its own paper sizes, colour modes, and supported sides. Checkout checks that one printer can fulfil each item. An enabled OS queue can accept jobs while its printer is offline. See the [owner setup guide](OWNER_SETUP_GUIDE.md#6-printers--smart-capability-routing-managing-1020-printers).
 - **Dynamic Per-Page Pricing:** Pricing syncs in real-time from the kiosk's local settings (B&W per-page, Color per-page, and custom shop branding).
 - **Direct UPI & Razorpay Checkout:** The kiosk creates orders, checks signatures, and confirms capture directly — **no Razorpay webhook is needed** (if upgrading from an older relay-based setup, delete any old `/api/webhooks/razorpay` webhook subscription in Razorpay).
   - **Razorpay Dashboard:** As account owner, enable **Account & Settings → Payments and refunds → Capture and refund settings → Auto-capture all payments**, and make sure the **Test Mode / Live Mode** toggle matches the keys entered in the kiosk.
@@ -154,8 +155,8 @@ Customers never need to download an application, join a local Wi-Fi network, or 
 
 #### Seamless Mobile Experience
 1. **Camera scan**: Customer scans the dynamic machine QR code.
-2. **Document upload**: Drag & drop or select PDFs, PNGs, and JPEGs.
-3. **Print options**: Choose copies, Black & White, or Color.
+2. **Add to order**: Upload PDF, PNG, JPEG, or WebP files, create a photo collage, or add an ID card copy.
+3. **Print options**: Choose a compatible paper size, colour, sides, and copies. Check the preview, physical sheets, and total before paying.
 4. **Pay**: Tap to trigger phone UPI intent or scan payment QR.
 5. **Get OTP**: Instant display of the 6-digit release code.
 
@@ -221,7 +222,7 @@ JetPrint provides native ARM64 Linux builds (`linux-aarch64`), enabling you to d
 ```sh
 # 1. Install runtime dependencies & JetPrint on Raspberry Pi OS 64-bit
 sudo apt update
-sudo apt install -y libwebkit2gtk-4.1-0 libcups2 libappindicator3-1 librsvg2-2
+sudo apt install -y libwebkit2gtk-4.1-0 libcups2 cups-client libappindicator3-1 librsvg2-2
 sudo apt install ./JetPrint_*_arm64.deb
 
 # 2. Add your printer in CUPS (http://localhost:631)
