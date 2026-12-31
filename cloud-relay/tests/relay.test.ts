@@ -1836,6 +1836,31 @@ describe('JetPrint Cloud Relay', () => {
     }
   });
 
+  it('serves public AdSense verification files and keeps Auto ads out of the checkout workspace', async () => {
+    const ads = await fetch(`${baseUrl}/ads.txt`, { redirect: 'error' });
+    expect(ads.status).toBe(200);
+    expect(ads.headers.get('content-type')).toMatch(/^text\/plain\b/);
+    const publisher = /^google\.com, (pub-\d+), DIRECT, f08c47fec0942fa0\s*$/.exec(await ads.text());
+    expect(publisher).not.toBeNull();
+
+    const robots = await fetch(`${baseUrl}/robots.txt`, { redirect: 'error' });
+    expect(robots.status).toBe(200);
+    expect(robots.headers.get('content-type')).toMatch(/^text\/plain\b/);
+    expect((await robots.text()).trim()).toBe('User-agent: *\nAllow: /');
+
+    for (const page of ['/', '/about', '/how-it-works', '/guide', '/faq', '/downloads', '/support', '/pricing', '/delivery', '/contact', '/terms', '/privacy', '/refunds']) {
+      const response = await fetch(`${baseUrl}${page}`, { redirect: 'error' });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain(`adsbygoogle.js?client=ca-${publisher![1]}`);
+    }
+
+    for (const page of ['/upload', '/upload?machine_id=test-kiosk', '/index.html', '/?machine_id=test-kiosk']) {
+      const response = await fetch(`${baseUrl}${page}`);
+      expect(response.status).toBe(200);
+      expect(await response.text()).not.toContain('adsbygoogle.js');
+    }
+  });
+
   it('uses the JetPrint logo as the favicon on the upload and service pages', async () => {
     const logo = await fetch(`${baseUrl}/jetprint.png`);
     expect(logo.status).toBe(200);
