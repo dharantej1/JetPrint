@@ -56,6 +56,13 @@ const FALLBACK_STATE: KioskState = {
   supportsColor: true,
 };
 
+const relayFields = ({ relayConnected, relayStatus, relayMessage, relayAuthError }: KioskState) => ({
+  relayConnected,
+  relayStatus,
+  relayMessage,
+  relayAuthError,
+});
+
 const formatPrinterFleetStatus = (
   configuredPrinters?: ConfiguredPrinter[],
   defaultPrinter?: string | null
@@ -191,7 +198,7 @@ const KioskApp: React.FC = () => {
   selectedDateRef.current = selectedDate;
   const relayConnectedRef = useRef(kioskState.relayConnected);
   relayConnectedRef.current = kioskState.relayConnected;
-  const relayEventReceivedRef = useRef(false);
+  const relayEventCountRef = useRef(0);
 
   // Updater state
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -401,24 +408,20 @@ const KioskApp: React.FC = () => {
   );
 
   const loadState = useCallback(async () => {
+    const relayEventCount = relayEventCountRef.current;
     try {
       const state = await getKioskState();
+      // Keep relay events that arrive while the backend snapshot is in flight.
+      const relayEventDuringLoad = relayEventCountRef.current !== relayEventCount;
       setKioskState((prev) => ({
         ...state,
         configuredPrinters: state.configuredPrinters ?? prev.configuredPrinters,
-        ...(relayEventReceivedRef.current
-          ? {
-              relayConnected: prev.relayConnected,
-              relayStatus: prev.relayStatus,
-              relayMessage: prev.relayMessage,
-              relayAuthError: prev.relayAuthError,
-            }
-          : {}),
+        ...(relayEventDuringLoad ? relayFields(prev) : {}),
       }));
       const isRushActive =
         state.kioskMode === "owner" && Boolean(state.rushMode || state.rushHourAutoPrint);
       setRushHourEnabled(isRushActive);
-      if (!relayEventReceivedRef.current) {
+      if (!relayEventDuringLoad) {
         setRelayStatus(state.relayStatus);
         setRelayMessage(state.relayMessage);
         setRelayAuthError(state.relayAuthError);
@@ -437,7 +440,7 @@ const KioskApp: React.FC = () => {
         });
 
       if (state.kioskMode === "owner") {
-        const isRelayConnected = relayEventReceivedRef.current
+        const isRelayConnected = relayEventDuringLoad
           ? relayConnectedRef.current
           : state.relayConnected;
         if (isRelayConnected) {
@@ -486,7 +489,7 @@ const KioskApp: React.FC = () => {
             }
           },
           onRelayStatus: (event) => {
-            relayEventReceivedRef.current = true;
+            relayEventCountRef.current += 1;
             relayConnectedRef.current = event.connected;
             setRelayStatus(event.status);
             setRelayMessage(event.message);
@@ -978,11 +981,9 @@ const KioskApp: React.FC = () => {
           initialState={kioskState}
           onComplete={(next) => {
             if (next) {
-              setKioskState(next);
-              setRelayStatus(next.relayStatus);
-              setRelayMessage(next.relayMessage);
+              setKioskState((prev) => ({ ...next, ...relayFields(prev) }));
             }
-            loadState();
+            void loadState();
           }}
         />
       )}
