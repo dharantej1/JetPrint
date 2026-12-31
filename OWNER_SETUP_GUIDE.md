@@ -200,7 +200,7 @@ Keep your original payment account available until all payments and refunds are 
 
 ## 4. Understanding the Connection Status Pill
 
-The **status pill** in the top-right header shows your Cloud Relay connection at a glance:
+The **status pill** in the top-right header updates automatically during and after first-run setup. Check for **Relay Online** after launching the kiosk.
 
 | Status Pill | Indicator | Meaning & Action |
 |---|---|---|

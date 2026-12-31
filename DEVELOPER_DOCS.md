@@ -238,7 +238,7 @@ If the kiosk disconnects during checkout, it resumes polling pending orders on s
 | `set_storage_path` | Storage | `path: string` | `KioskState` | Moves database, jobs, and logs to selected storage folder. |
 | `get_logs` | Logs | `lines?: number` | `string[]` | Reads recent entries from `logs/jetprint.log`. |
 | `clear_logs` | Logs | — | `void` | Clears diagnostic log file contents. |
-| `open_logs_window` | Logs | — | `void` | Opens standalone Tauri window to monitor live logs. |
+| `open_logs_window` | Logs | — | `void` | Opens or focuses the live Logs window. Runs asynchronously to avoid a WebView2 deadlock on Windows. |
 | `list_printers` | Printer | — | `PrinterInfo[]` | Enumerates available OS printers (CUPS / spooler). |
 | `get_configured_printers` | Printer | — | `ConfiguredPrinter[]` | Loads configured printers, pool assignments, and capability tags. |
 | `save_configured_printers` | Printer | `printers: ConfiguredPrinter[]` | `void` | Persists printer pool configurations, nicknames, and active flags. |
