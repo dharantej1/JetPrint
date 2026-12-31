@@ -21,6 +21,7 @@ use crate::storage::{delete_job_files, normalize_storage_dir, SharedStorage};
 use crate::ws_client::RelayHandle;
 
 static PRINT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static LOGS_WINDOW_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub struct AppState {
     pub app_data_dir: PathBuf,
@@ -849,8 +850,10 @@ pub fn clear_logs(state: State<'_, AppState>) -> Result<(), String> {
     state.logger.clear_logs()
 }
 
+// Creating a WebView from a synchronous Tauri command can deadlock WebView2 on Windows.
 #[tauri::command]
-pub fn open_logs_window(app: AppHandle) -> Result<(), String> {
+pub async fn open_logs_window(app: AppHandle) -> Result<(), String> {
+    let _guard = LOGS_WINDOW_LOCK.lock().await;
     if let Some(win) = app.get_webview_window("logs") {
         let _ = win.unminimize();
         win.set_focus()
